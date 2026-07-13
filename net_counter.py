@@ -72,7 +72,7 @@ from typing import Optional
 # ============================================================
 # 定数・テーマ
 # ============================================================
-VERSION   = "2.1.0"
+VERSION   = "2.3.34"
 APP_TITLE = "NET::COUNTER COLLECTOR"
 GITHUB_REPO = "chichirou/netcounter"  # GitHub リポジトリ (owner/repo)
 
@@ -195,6 +195,130 @@ _BASE_DIR   = Path(_sys.executable).parent if getattr(_sys, 'frozen', False) els
 REPORT_DIR  = _BASE_DIR / "reports"
 CONFIGS_DIR = _BASE_DIR / "configs"  # running-config バックアップの保存先
 LOGS_DIR    = _BASE_DIR / "device_logs"  # 機器のシステムログ(show log等)の保存先
+
+
+def _find_app_icon():
+    """net_counter.ico を実行環境に応じて探す。
+    PyInstaller(onedir)では .ico が _internal\\ に入るため、exe直下だけでなく
+    _internal とスクリプト同階層も探索する。見つからなければ None。"""
+    cands = [
+        _BASE_DIR / "net_counter.ico",
+        _BASE_DIR / "_internal" / "net_counter.ico",
+        Path(__file__).resolve().parent / "net_counter.ico",
+    ]
+    for p in cands:
+        try:
+            if p.exists():
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _enable_dpi_awareness():
+    """高DPIディスプレイでアイコン/文字がぼやけないようプロセスをDPI対応にする。
+    PyInstaller製EXEは既定でDPI非対応のためビットマップ拡大されてぼやける。
+    Windows以外・未対応OSでは何もしない。root生成より前に呼ぶこと。"""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        # System DPI Aware（Tkで最も安定。主モニタのDPIで鮮明に描画）
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def _set_app_user_model_id():
+    """タスクバーがホスト(python.exe)ではなく本アプリのアイコンを使うようにする。"""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Chichirou.NetCounterCollector")
+    except Exception:
+        pass
+
+
+def _acquire_single_instance():
+    """二重起動防止。既に起動中なら False。取得できたら True（ハンドルを保持）。
+    Windowsは名前付きMutex、それ以外は常にTrue（許可）。"""
+    import sys
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(
+            None, False, "NetCounterCollector_SingleInstance_Mutex")
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False
+        global _SINGLE_INSTANCE_MUTEX
+        _SINGLE_INSTANCE_MUTEX = handle
+        return True
+    except Exception:
+        return True  # 失敗時は安全側で起動を許可
+
+
+def _release_single_instance():
+    """保持中のMutexを解放（自己再起動の直前に呼ぶ）。"""
+    global _SINGLE_INSTANCE_MUTEX
+    try:
+        if _SINGLE_INSTANCE_MUTEX:
+            import ctypes
+            ctypes.windll.kernel32.ReleaseMutex(_SINGLE_INSTANCE_MUTEX)
+            ctypes.windll.kernel32.CloseHandle(_SINGLE_INSTANCE_MUTEX)
+            _SINGLE_INSTANCE_MUTEX = None
+    except Exception:
+        pass
+
+
+def _focus_existing_window():
+    """既に起動中の本アプリのウィンドウを前面に出す。"""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.FindWindowW(None, APP_TITLE)
+        if hwnd:
+            SW_RESTORE = 9
+            ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _open_folder(path: Path):
+    """指定フォルダをOSのファイルマネージャーで開く（なければ作成）"""
+    import subprocess, sys as _sys
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        if _sys.platform == "win32":
+            subprocess.Popen(["explorer", str(path)])
+        elif _sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as e:
+        print(f"[_open_folder] フォルダを開けませんでした: {e}")
 
 # Telnet のタイムアウト(秒)
 TELNET_TIMEOUT  = 10
@@ -536,6 +660,8 @@ VENDORS = {
                           "show cpu history\n"
                           "show memory\n"
                           "show vlan brief"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac address-table",
     },
     "cisco_ios": {
         "name": "Cisco IOS",
@@ -551,6 +677,42 @@ VENDORS = {
                           "show ip interface brief\n"
                           "show cdp neighbors\n"
                           "show processes cpu sorted | exclude 0.00"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac address-table",
+    },
+    "cisco_nxos": {
+        "name": "Cisco NX-OS",
+        "command": "show interface counters errors",
+        "paging_off": "terminal length 0",
+        "enable_cmd": "",   # NX-OS はログイン直後から特権 exec。enable 無し
+        "backup_command": "show running-config",
+        "log_command": "show logging",
+        "tech_command": "show tech-support",
+        "info_command": ("show version\n"
+                          "show inventory\n"
+                          "show interface status\n"
+                          "show ip interface brief\n"
+                          "show cdp neighbors\n"
+                          "show processes cpu sort"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac address-table",
+    },
+    "arista": {
+        "name": "Arista EOS",
+        "command": "show interfaces counters errors",
+        "paging_off": "terminal length 0",
+        "enable_cmd": "enable",
+        "backup_command": "show running-config",
+        "log_command": "show logging",
+        "tech_command": "show tech-support",
+        "info_command": ("show version\n"
+                          "show inventory\n"
+                          "show interfaces status\n"
+                          "show ip interface brief\n"
+                          "show lldp neighbors\n"
+                          "show processes top once"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac address-table",
     },
     "fortigate": {
         "name": "FortiGate",
@@ -570,6 +732,9 @@ VENDORS = {
                           "diagnose sys top-summary\n"
                           "get router info routing-table summary\n"
                           "get system ha status"),
+        # フルテーブル (info_command の summary とは別に取得)
+        "route_command": "get router info routing-table all",
+        "fdb_command":   "diagnose ip arp list",
     },
     "yamaha": {
         "name": "Yamaha",
@@ -583,6 +748,8 @@ VENDORS = {
                           "show status lan\n"
                           "show ip route\n"
                           "show arp"),
+        "route_command": "show ip route",
+        "fdb_command":   "show arp",   # Yamaha はL3ルーター。ARPテーブルで代替
     },
     "juniper": {
         "name": "Juniper (Junos)",
@@ -597,6 +764,9 @@ VENDORS = {
                           "show interfaces terse\n"
                           "show route summary\n"
                           "show system uptime"),
+        # info_command はサマリーのみ → ここでフルテーブルを取得
+        "route_command": "show route",
+        "fdb_command":   "show ethernet-switching table",
     },
     "extreme": {
         "name": "Extreme (EXOS)",
@@ -611,6 +781,8 @@ VENDORS = {
                           "show ports no-refresh\n"
                           "show vlan\n"
                           "show iproute"),
+        "route_command": "show iproute",
+        "fdb_command":   "show fdb",
     },
     "hp_aruba": {
         "name": "HP / Aruba",
@@ -625,10 +797,12 @@ VENDORS = {
                           "show interfaces brief\n"
                           "show vlan\n"
                           "show ip route"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac-address",
     },
     "nec_ix": {
         "name": "NEC IX",
-        "command": "show interface",
+        "command": "show interface\nshow device GigaEthernet2",
         "paging_off": "terminal length 0",
         "enable_cmd": "enable-config",
         "backup_command": "show running-config",
@@ -638,6 +812,8 @@ VENDORS = {
                           "show environment\n"
                           "show interface summary\n"
                           "show ip route"),
+        "route_command": "show ip route",
+        "fdb_command":   "show arp",   # NEC IX はL3ルーター。ARPテーブルで代替
     },
     "fujitsu_sir": {
         "name": "富士通 Si-R",
@@ -650,6 +826,8 @@ VENDORS = {
         "info_command": ("show system information\n"
                           "show status ether\n"
                           "show ip route"),
+        "route_command": "show ip route",
+        "fdb_command":   "show arp",   # Si-R はL3ルーター。ARPテーブルで代替
     },
     "paloalto": {
         "name": "Palo Alto (PAN-OS)",
@@ -664,6 +842,8 @@ VENDORS = {
                           "show arp all\n"
                           "show routing route\n"
                           "show system resources"),
+        "route_command": "show routing route",
+        "fdb_command":   "show mac all",
     },
     "fortiswitch": {
         "name": "Fortinet FortiSwitch",
@@ -679,6 +859,8 @@ VENDORS = {
                           "get system performance status\n"
                           "diagnose switch trunk list\n"
                           "diagnose switch vlan list"),
+        "route_command": "get router info routing-table all",
+        "fdb_command":   "diagnose switch mac-address list",
     },
     "alaxala": {
         "name": "アラクサラ (AX Series)",
@@ -693,6 +875,8 @@ VENDORS = {
                           "show interfaces brief\n"
                           "show vlan\n"
                           "show ip route"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac-address-table",
     },
     "panasonic": {
         "name": "パナソニック (PN Series)",
@@ -707,6 +891,8 @@ VENDORS = {
                           "show interfaces status\n"
                           "show vlan brief\n"
                           "show ip route"),
+        "route_command": "show ip route",
+        "fdb_command":   "show mac-address-table",
     },
 }
 # ドロップダウン用の順序付きリスト
@@ -832,6 +1018,8 @@ class DeviceConfig:
     enabled: bool = True
     group: str = ""              # グループ名（空文字列 = 未分類）
     source_ip: str = ""          # 送信元IP（空=全般設定を使用）
+    location: str = ""           # 設置場所（完成図書用）
+    purpose: str = ""            # 使用用途（完成図書用）
 
 @dataclass
 class SmtpConfig:
@@ -884,10 +1072,12 @@ class GeneralConfig:
     ping_before_collect: bool = False  # True=各機器に Ping して応答あるものだけ取得
     ping_timeout: int = 2        # Ping タイムアウト(秒)
     notify_on_complete: bool = False  # True=自動実行完了時にデスクトップ通知
-    config_backup_mode: str = "off"   # "off"|"always"|"daily"|"weekly"
-    log_retrieve_mode: str = "off"    # "off"|"always"|"daily"|"weekly"  - show log 等のシステムログ取得
-    tech_retrieve_mode: str = "off"   # "off"|"always"|"daily"|"weekly"  - show tech-support 等の詳細診断ログ取得
-    info_retrieve_mode: str = "off"   # "off"|"always"|"daily"|"weekly"  - show system 等の診断情報取得
+    config_backup_mode: str = "off"   # "off"|"always"|"daily"|"weekly"|"monthly"
+    log_retrieve_mode: str = "off"    # "off"|"always"|"daily"|"weekly"|"monthly"  - show log 等のシステムログ取得
+    tech_retrieve_mode: str = "off"   # "off"|"always"|"daily"|"weekly"|"monthly"  - show tech-support 等の詳細診断ログ取得
+    info_retrieve_mode: str = "off"   # "off"|"always"|"daily"|"weekly"|"monthly"  - show system 等の診断情報取得
+    route_retrieve_mode: str = "off"  # "off"|"always"|"daily"|"weekly"|"monthly"  - ルートテーブル取得
+    fdb_retrieve_mode: str = "off"    # "off"|"always"|"daily"|"weekly"|"monthly"  - FDB/MACアドレステーブル取得
     retry_count: int = 1         # 接続失敗時のリトライ回数 (0=リトライなし, 最大3)
     retry_interval: int = 5      # リトライ間隔(秒)
     update_check_interval: int = 6  # アップデート確認間隔(時間) 0=無効
@@ -1252,6 +1442,79 @@ class SimpleTelnet:
 # ============================================================
 # SSH クライアント (paramiko ベース)
 # ============================================================
+# 古いネットワーク機器（ssh-rsa/ssh-dss しか出さない等）への接続互換用
+_LEGACY_SSH_KEYS    = ("ssh-rsa", "ssh-dss")
+_LEGACY_SSH_KEX     = ("diffie-hellman-group14-sha1",
+                       "diffie-hellman-group1-sha1",
+                       "diffie-hellman-group-exchange-sha1")
+_LEGACY_SSH_CIPHERS = ("aes256-cbc", "aes128-cbc", "3des-cbc")
+_LEGACY_SSH_MACS    = ("hmac-sha1", "hmac-sha1-96")
+
+
+def _relax_ssh_algorithms(transport):
+    """モダン優先のまま、対応している旧SSHアルゴリズムを末尾に追加する。
+
+    旧機器（AlliedWare Plus x230, NEC IX 等で ssh-rsa/ssh-dss や旧kex/cipherしか
+    出さないもの）への接続互換用。SecurityOptions のセッターは未対応名を弾くので、
+    この版で有効な名前だけが安全に追加される。
+    ※ paramiko 4.0+ では ssh-rsa/ssh-dss が _key_info から削除済みで追加できないため、
+      根本対応は requirements の paramiko>=3.4,<4 ピン留めが必須（本処理は上乗せ）。
+    """
+    try:
+        so = transport.get_security_options()
+    except Exception:
+        return
+    for attr, extra in (("key_types", _LEGACY_SSH_KEYS),
+                        ("kex", _LEGACY_SSH_KEX),
+                        ("ciphers", _LEGACY_SSH_CIPHERS),
+                        ("digests", _LEGACY_SSH_MACS)):
+        try:
+            cur = list(getattr(so, attr))
+        except Exception:
+            continue
+        for a in extra:
+            if a in cur:
+                continue
+            try:
+                setattr(so, attr, tuple(cur + [a]))   # 無効名はここで例外→skip
+                cur.append(a)
+            except Exception:
+                pass
+
+
+def _enable_legacy_hostkeys():
+    """paramiko 4.0+ で既定から削除された ssh-rsa(SHA-1) ホスト鍵を復活させる。
+
+    RSAKey クラス自体は残っているため、RSAKey.HASHES に ssh-rsa→SHA-1 を足し、
+    Transport._key_info / _preferred_keys に ssh-rsa を登録すると、ホスト鍵の
+    提示・SHA-1署名検証まで通る（＝「no acceptable host key」が解消）。
+    これにより paramiko 5.0 のまま ssh-rsa を出す旧機器（Allied x230 等）へ接続可。
+    ※ ssh-dss は DSSKey ごと削除済みで復活不可（その機器のみ paramiko>=3.4,<4 が必要）。
+    冪等・best-effort（paramiko 3.x では既に有効なので実質no-op、失敗しても従来通り）。
+    """
+    if not HAS_PARAMIKO:
+        return
+    try:
+        from paramiko import RSAKey
+        hashes_map = getattr(RSAKey, "HASHES", None)
+        if hashes_map is not None and "ssh-rsa" not in hashes_map:
+            from cryptography.hazmat.primitives import hashes as _ch
+            hashes_map["ssh-rsa"] = _ch.SHA1
+            hashes_map.setdefault("ssh-rsa-cert-v01@openssh.com", _ch.SHA1)
+        ki = getattr(paramiko.Transport, "_key_info", None)
+        if isinstance(ki, dict) and "ssh-rsa" not in ki:
+            ki["ssh-rsa"] = RSAKey
+        pk = list(getattr(paramiko.Transport, "_preferred_keys", ()) or ())
+        if "ssh-rsa" not in pk:
+            paramiko.Transport._preferred_keys = tuple(pk + ["ssh-rsa"])
+    except Exception:
+        pass
+
+
+# インポート時に一度適用（ssh-rsa 機器へ paramiko 5.0 のまま接続できるように）
+_enable_legacy_hostkeys()
+
+
 class SimpleSSH:
     """
     paramiko ベースの SSH クライアント。
@@ -1282,31 +1545,35 @@ class SimpleSSH:
                     f"このPCに割り当てられていないIPの可能性があります。"
                     f"(元エラー: {e})") from e
             raise
+        _enable_legacy_hostkeys()   # ssh-rsa 復活（paramiko 5.0 のまま旧機器対応）
         self.transport = paramiko.Transport(sock)
 
-        # ネットワーク機器向け: ssh-dss を強制追加
-        # paramiko 4.0.0 では DSSKey クラスごと削除されているため、
-        # DSSKey が存在する場合のみ ssh-dss を有効化する
-        try:
-            if hasattr(paramiko, 'DSSKey'):
-                preferred = list(self.transport._preferred_keys)
-                if 'ssh-dss' not in preferred:
-                    preferred.append('ssh-dss')
-                self.transport._preferred_keys = tuple(preferred)
-                key_info = getattr(self.transport, '_key_info', {})
-                if 'ssh-dss' not in key_info:
-                    key_info['ssh-dss'] = paramiko.DSSKey
-                    self.transport._key_info = key_info
-        except Exception:
-            pass
+        # ネットワーク機器向け: モダン優先のまま、対応する旧アルゴリズム
+        # （旧kex/cipher/mac）を末尾に追加して互換性を確保。ssh-rsa は上の
+        # _enable_legacy_hostkeys() で復活済み（paramiko 5.0 でも接続可）。
+        _relax_ssh_algorithms(self.transport)
 
-        # 認証
-        if key_filename:
-            pkey = paramiko.RSAKey.from_private_key_file(
-                key_filename, password=password or None)
-            self.transport.connect(username=username, pkey=pkey)
-        else:
-            self.transport.connect(username=username, password=password)
+        # 認証（ssh-dss のみの機器 × paramiko 4.0+ の場合だけ原因を明示）
+        try:
+            if key_filename:
+                pkey = paramiko.RSAKey.from_private_key_file(
+                    key_filename, password=password or None)
+                self.transport.connect(username=username, pkey=pkey)
+            else:
+                self.transport.connect(username=username, password=password)
+        except paramiko.SSHException as e:
+            msg = str(e).lower()
+            # ssh-rsa は復活パッチで対応済み。DSSKey が無い(=4.0+)のに host key 系で
+            # 失敗した場合は「ssh-dss のみの機器」の可能性が高いので案内する。
+            if (not hasattr(paramiko, "DSSKey")
+                    and ("host key" in msg or "incompatible" in msg
+                         or "no acceptable" in msg)):
+                raise paramiko.SSHException(
+                    f"この機器はホスト鍵が ssh-dss のみの可能性があります。"
+                    f"paramiko {paramiko.__version__} は ssh-dss 非対応(DSSKey削除済)のため、"
+                    f'その機器だけは pip install "paramiko>=3.4,<4" が必要です。'
+                    f"（元エラー: {e}）") from e
+            raise
 
         self.channel = self.transport.open_session()
         self.channel.get_pty(width=200, height=50)
@@ -1489,15 +1756,19 @@ class TelnetWorker:
                  log_mode: str = "off",
                  tech_mode: str = "off",
                  info_mode: str = "off",
+                 route_mode: str = "off",
+                 fdb_mode: str = "off",
                  source: str = "manual") -> dict:
         """
         機器に接続してコマンドを実行し結果を返す。
         global_source_ip は全般設定のデフォルト送信元IP（dev.source_ip が空のときに使用）。
         ping_check=True なら事前に ICMP ping で疎通確認し、応答なしなら即エラーを返す。
-        backup_mode: "off"|"always"|"daily"|"weekly" - running-config バックアップ頻度
+        backup_mode: "off"|"always"|"daily"|"weekly"|"monthly" - running-config バックアップ頻度
         log_mode:    同上 - システムログ (show log 等) の取得頻度
         tech_mode:   同上 - 詳細ログ (show tech-support 等) の取得頻度
         info_mode:   同上 - 診断情報 (show system, show int brief 等) の取得頻度
+        route_mode:  同上 - ルートテーブル (show ip route 等) の取得頻度
+        fdb_mode:    同上 - FDB/MACアドレステーブル (show mac-address-table 等) の取得頻度
         """
         proto = getattr(dev, "protocol", "telnet") or "telnet"
         # 送信元IP解決
@@ -1613,9 +1884,16 @@ class TelnetWorker:
             tn.read_all_available(wait=1.0)
 
             # コマンド実行（複数コマンド対応: 改行区切り）
-            commands = [c.strip() for c in dev.command.split("\\n") if c.strip()]
+            commands = [c.strip() for c in dev.command.split("\n") if c.strip()]
             if not commands:
                 commands = [dev.command.strip()]
+
+            # NEC IX 救済: 既存登録機器が古いコマンド("show interface"単体)を保存している場合でも
+            # 内蔵スイッチHUBのポート個別カウンター(show device)を必ず取得する。
+            # ユーザーが明示的に "show device" を含めている場合は尊重して追加しない。
+            if dev.vendor == "nec_ix":
+                if not any("show device" in c.lower() for c in commands):
+                    commands.append("show device GigaEthernet2")
 
             # FortiGate 特殊処理: 引数なしの "diagnose hardware deviceinfo nic" または
             # "diagnose netlink interface list" を検出したら、NIC一覧を取得して各NIC個別に展開
@@ -1770,25 +2048,27 @@ class TelnetWorker:
                                 callback(f"  [{dev.name}] 💾 config バックアップ中...")
                             tn.write(backup_cmd.encode("ascii") + b"\r\n")
                             time.sleep(COMMAND_WAIT)
-                            # config は大きいので長めのタイムアウト
-                            raw_cfg = tn.read_until_prompt(timeout=READ_TIMEOUT * 3)
+                            # FortiGate / Juniper 等は config が非常に大きいため
+                            # ベンダーに応じてタイムアウトを調整する
+                            _large_config_vendors = {
+                                "fortigate", "fortiswitch", "juniper", "paloalto"}
+                            if dev.vendor in _large_config_vendors:
+                                _cfg_timeout = READ_TIMEOUT * 20  # 300秒
+                            else:
+                                _cfg_timeout = READ_TIMEOUT * 3   # 45秒
+                            # config は大きいのでアイドル検知付き読み取りを使用
+                            raw_cfg = tn.read_until_idle_or_prompt(
+                                max_timeout=_cfg_timeout,
+                                idle_timeout=8.0)
                             cfg_text = ConfigBackupManager._decode_robust(raw_cfg)
                             cfg_clean = ConfigBackupManager._clean_config_output(
                                 cfg_text, backup_cmd)
-                            # デバッグ: クリーンアップ後も文字化けの疑いがある場合に備え
-                            # 生バイト列を .raw.bin として同一フォルダに保存 (最新1世代のみ)
-                            try:
-                                dbg_folder = ConfigBackupManager.device_folder(
-                                    dev.name, dev.host, proto)
-                                dbg_folder.mkdir(parents=True, exist_ok=True)
-                                dbg_file = dbg_folder / "_latest_raw.bin"
-                                if isinstance(raw_cfg, bytes):
-                                    dbg_file.write_bytes(raw_cfg)
-                                else:
-                                    dbg_file.write_bytes(
-                                        str(raw_cfg).encode("utf-8", errors="replace"))
-                            except Exception:
-                                pass
+                            # cfg_clean が空または極端に短い場合は
+                            # クリーニングなしの decoded テキストで保存を試みる
+                            if len(cfg_clean.strip()) < 10 and len(cfg_text.strip()) > 10:
+                                cfg_clean = cfg_text.strip() + "\n"
+                                if callback:
+                                    callback(f"  [{dev.name}] ⚠ config クリーニングで本文が失われたため生テキストで保存")
                             binfo = ConfigBackupManager.save(
                                 dev.name, dev.host, proto, cfg_clean,
                                 group=getattr(dev, "group", ""),
@@ -1815,8 +2095,11 @@ class TelnetWorker:
 
             # --- システムログ取得 (show log / show logging 等) ---
             if log_mode and log_mode != "off":
-                if DeviceLogManager.should_retrieve_now(
-                        "log", dev.name, dev.host, log_mode, source):
+                _do_log, _why_log = DeviceLogManager.should_retrieve_now_reason(
+                    "log", dev.name, dev.host, log_mode, source)
+                if callback:
+                    callback(f"  [{dev.name}] 📜 ログ取得判定: {_why_log}")
+                if _do_log:
                     vendor_def = VENDORS.get(dev.vendor, {})
                     log_cmd = vendor_def.get("log_command", "")
                     if log_cmd:
@@ -1992,6 +2275,120 @@ class TelnetWorker:
                             if callback:
                                 callback(f"  [{dev.name}] ✘ 詳細ログ取得失敗: {te}")
 
+            # --- ルートテーブル取得 (show ip route 等) ---
+            if route_mode and route_mode != "off":
+                if DeviceLogManager.should_retrieve_now(
+                        "route", dev.name, dev.host, route_mode, source):
+                    vendor_def = VENDORS.get(dev.vendor, {})
+                    route_cmd = vendor_def.get("route_command", "")
+                    if route_cmd:
+                        try:
+                            if callback:
+                                callback(f"  [{dev.name}] 🗺 ルートテーブル取得中...")
+                            sub_cmds = [
+                                c.strip() for c in
+                                route_cmd.replace("\\n", "\n").split("\n")
+                                if c.strip()]
+                            route_parts = []
+                            for sub in sub_cmds:
+                                tn.write(sub.encode("ascii") + b"\r\n")
+                                time.sleep(COMMAND_WAIT)
+                                chunk = tn.read_until_idle_or_prompt(
+                                    max_timeout=READ_TIMEOUT * 4,
+                                    idle_timeout=5.0)
+                                chunk_b = chunk if isinstance(chunk, bytes) else \
+                                    str(chunk).encode("utf-8", errors="replace")
+                                chunk_text = ConfigBackupManager._decode_robust(chunk_b)
+                                chunk_clean = ConfigBackupManager._clean_config_output(
+                                    chunk_text, sub)
+                                route_parts.append(
+                                    f"\n{'='*60}\n"
+                                    f"# {sub}\n"
+                                    f"{'='*60}\n"
+                                    f"{chunk_clean}")
+                            route_all = "".join(route_parts).strip() + "\n"
+                            header = (
+                                f"{'='*60}\n"
+                                f"ルートテーブル取得 — {dev.name} ({dev.host})\n"
+                                f"日時: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                                f"ベンダー: {dev.vendor}\n"
+                                f"プロトコル: {proto}\n"
+                                f"{'='*60}\n")
+                            rinfo = DeviceLogManager.save(
+                                "route", dev.name, dev.host, proto,
+                                header + route_all,
+                                group=getattr(dev, "group", ""))
+                            result["routelog"] = rinfo
+                            if callback:
+                                if rinfo.get("saved"):
+                                    size_kb = rinfo.get("size", 0) / 1024
+                                    callback(f"  [{dev.name}] ✔ ルートテーブル取得 ({size_kb:.1f} KB)")
+                                elif rinfo.get("error"):
+                                    callback(f"  [{dev.name}] ✘ ルートテーブル取得失敗: {rinfo['error']}")
+                        except Exception as re_:
+                            result["routelog"] = {"saved": False,
+                                                   "error": str(re_), "lines": 0,
+                                                   "line_delta": 0}
+                            if callback:
+                                callback(f"  [{dev.name}] ✘ ルートテーブル取得失敗: {re_}")
+
+            # --- FDB/MACアドレステーブル取得 (show mac-address-table 等) ---
+            if fdb_mode and fdb_mode != "off":
+                if DeviceLogManager.should_retrieve_now(
+                        "fdb", dev.name, dev.host, fdb_mode, source):
+                    vendor_def = VENDORS.get(dev.vendor, {})
+                    fdb_cmd = vendor_def.get("fdb_command", "")
+                    if fdb_cmd:
+                        try:
+                            if callback:
+                                callback(f"  [{dev.name}] 📋 FDB/MACテーブル取得中...")
+                            sub_cmds = [
+                                c.strip() for c in
+                                fdb_cmd.replace("\\n", "\n").split("\n")
+                                if c.strip()]
+                            fdb_parts = []
+                            for sub in sub_cmds:
+                                tn.write(sub.encode("ascii") + b"\r\n")
+                                time.sleep(COMMAND_WAIT)
+                                chunk = tn.read_until_idle_or_prompt(
+                                    max_timeout=READ_TIMEOUT * 4,
+                                    idle_timeout=5.0)
+                                chunk_b = chunk if isinstance(chunk, bytes) else \
+                                    str(chunk).encode("utf-8", errors="replace")
+                                chunk_text = ConfigBackupManager._decode_robust(chunk_b)
+                                chunk_clean = ConfigBackupManager._clean_config_output(
+                                    chunk_text, sub)
+                                fdb_parts.append(
+                                    f"\n{'='*60}\n"
+                                    f"# {sub}\n"
+                                    f"{'='*60}\n"
+                                    f"{chunk_clean}")
+                            fdb_all = "".join(fdb_parts).strip() + "\n"
+                            header = (
+                                f"{'='*60}\n"
+                                f"FDB/MACアドレステーブル取得 — {dev.name} ({dev.host})\n"
+                                f"日時: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                                f"ベンダー: {dev.vendor}\n"
+                                f"プロトコル: {proto}\n"
+                                f"{'='*60}\n")
+                            finfo = DeviceLogManager.save(
+                                "fdb", dev.name, dev.host, proto,
+                                header + fdb_all,
+                                group=getattr(dev, "group", ""))
+                            result["fdblog"] = finfo
+                            if callback:
+                                if finfo.get("saved"):
+                                    size_kb = finfo.get("size", 0) / 1024
+                                    callback(f"  [{dev.name}] ✔ FDB/MACテーブル取得 ({size_kb:.1f} KB)")
+                                elif finfo.get("error"):
+                                    callback(f"  [{dev.name}] ✘ FDB/MACテーブル取得失敗: {finfo['error']}")
+                        except Exception as fe:
+                            result["fdblog"] = {"saved": False,
+                                                 "error": str(fe), "lines": 0,
+                                                 "line_delta": 0}
+                            if callback:
+                                callback(f"  [{dev.name}] ✘ FDB/MACテーブル取得失敗: {fe}")
+
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
             result["elapsed"] = round(time.time() - t_start, 1)
             result["error"] = f"接続断: {e}"
@@ -2061,6 +2458,7 @@ class TelnetWorker:
                            ping_check=False, ping_timeout=2,
                            backup_mode="off", log_mode="off",
                            tech_mode="off", info_mode="off",
+                           route_mode="off", fdb_mode="off",
                            retry_count=1, retry_interval=5,
                            source="manual") -> dict:
         """
@@ -2085,6 +2483,7 @@ class TelnetWorker:
                 ping_check=ping_check, ping_timeout=ping_timeout,
                 backup_mode=backup_mode,
                 log_mode=log_mode, tech_mode=tech_mode, info_mode=info_mode,
+                route_mode=route_mode, fdb_mode=fdb_mode,
                 source=source)
 
             last_result = result
@@ -2152,7 +2551,7 @@ _ERROR_COUNTER_PATTERN = re.compile(
     r'(?i)'
     r'(?:err|drop|discard|fail|fault|collision|collsn|crc|fcs|align|'
     r'fragment|runt|giant|jabber|oversize|undersize|'
-    r'overrun|underrun|missed|abort|parity|watchdog|babble|'
+    r'overrun|underrun|overflow|missed|abort|parity|watchdog|babble|'
     r'heartbeat|exceed|invalid|corrupt|policed|l3_incomplete|'
     r'nobuffer|no_buffer|'
     r'timeout|throttle|lost_?carrier|no_?carrier|lost)'
@@ -2209,7 +2608,15 @@ class CounterParser:
             return {}
         parser_func = CounterParser._parsers.get(vendor)
         if parser_func:
-            return parser_func(raw_output)
+            parsed = parser_func(raw_output)
+            # ベンダー固有パーサーが実際にカウンターを取れていれば採用
+            if any(c for c in parsed.values()):
+                return parsed
+            # 空 or ポートのみでカウンター無し → 汎用フォールバックを試す
+            generic = CounterParser._parse_generic(raw_output)
+            if any(c for c in generic.values()):
+                return generic
+            return parsed
         # 未知ベンダー: 汎用パーサーにフォールバック
         return CounterParser._parse_generic(raw_output)
 
@@ -2229,20 +2636,74 @@ class CounterParser:
 
     @staticmethod
     def _parse_generic(raw_output: str) -> dict:
-        """汎用パーサー: キーワード=値 のペアを抽出"""
+        """汎用パーサー（フォールバック用）。
+        ベンダー固有パーサーが空だった時に、代表的な複数形式から
+        ポート単位でカウンターを推定抽出する。
+        対応形式の例:
+          - "Interface GigaEthernet0.0 is up" + "633599 packets input, ..."(NEC IX系)
+          - "GigabitEthernet0/1 is up" + "0 input errors, 5 CRC, ..."(Cisco系)
+          - "Physical interface: ge-0/0/0" + "Input bytes : ..."(Juniper系)
+          - "Name ...... 123" / "Name: 123" / "Name = 123"(AlliedWare/表形式以外)
+        """
         result = {}
-        port = "unknown"
-        counters = {}
+        cur = None
+
+        port_patterns = [
+            re.compile(r'^Interface\s+(\S+)\s+is\b', re.I),
+            re.compile(r'^Physical interface:\s+(\S+)', re.I),
+            re.compile(r'^Interface:\s*(\S+)\s*$', re.I),
+            re.compile(r'^(\S+)\s+is\s+(?:up|down|administratively|'
+                       r'connected|notconnect|disabled)\b', re.I),
+            re.compile(r'^(ether\s*\d+|lan\s*\d+)\s+information', re.I),
+            re.compile(r'.*Port\s+(port\d+\.\d+\.\d+)\s+Ethernet', re.I),
+        ]
+        # 番号先頭の代表的カウンター句（誤検出を避けるため句を限定）
+        numfirst = re.compile(
+            r'(\d+)\s+('
+            r'packets input|packets output|output requests|bytes|'
+            r'input errors|output errors|errors|drops|overruns|underruns|'
+            r'overflows|collisions|late collisions|CRC|giants|runts|'
+            r'discards|no buffer|ignored|aborts|abort|frame errors|'
+            r'deferred|unicasts|non-unicasts|multicasts|broadcasts'
+            r')\b', re.I)
+        namefirst_colon = re.compile(r'([A-Za-z][\w \-/]{1,40}?)\s*[:=]\s*(\d+)\b')
+        namefirst_dots  = re.compile(r'([A-Za-z][\w \-/]{1,40}?)\s*\.{2,}\s*(\d+)\b')
+
+        def setp(name, val):
+            nonlocal cur
+            if cur is None:
+                cur = "interface"
+                result.setdefault(cur, {})
+            key = name.strip().replace(" ", "_").replace("-", "_")
+            if key and not key[0].isdigit():
+                try:
+                    result[cur][key] = int(val)
+                except (ValueError, KeyError):
+                    pass
+
         for line in raw_output.splitlines():
-            stripped = line.strip()
-            if not stripped:
+            s = line.strip()
+            if not s:
                 continue
-            pairs = re.findall(r'(\w[\w\s]*?)\s*[=:]\s*(\d+)', stripped)
-            for name, val in pairs:
-                clean = name.strip().replace(" ", "_")
-                counters[clean] = int(val)
-        if counters:
-            result[port] = counters
+            hit = False
+            for rx in port_patterns:
+                m = rx.match(s)
+                if m:
+                    cur = m.group(1).rstrip(',;:').replace(" ", "")
+                    result.setdefault(cur, {})
+                    hit = True
+                    break
+            if hit:
+                continue
+            for val, name in numfirst.findall(s):
+                setp(name, val)
+            for name, val in namefirst_colon.findall(s):
+                setp(name, val)
+            for name, val in namefirst_dots.findall(s):
+                setp(name, val)
+
+        # カウンターの無いポートは除外
+        result = {p: c for p, c in result.items() if c}
         return result
 
 
@@ -2444,6 +2905,73 @@ def _parse_cisco_ios(raw_output: str) -> dict:
                     }
                     result[current_port][cmap.get(clean, clean)] = int(val)
 
+    return result
+
+
+# ============================================================
+# Cisco NX-OS パーサー (show interface counters errors)
+# ============================================================
+@CounterParser.register("cisco_nxos")
+def _parse_cisco_nxos(raw_output: str) -> dict:
+    """Cisco NX-OS の show interface counters errors をパース。
+
+    出力例（grounded: cisco.com Nexus 9000 troubleshooting-ports）:
+    --------------------------------------------------------------------------------
+    Port          Align-Err  FCS-Err   Xmit-Err  Rcv-Err  UnderSize  OutDiscards
+    --------------------------------------------------------------------------------
+    Eth1/1               0          6          0          4          0          2
+    Eth1/2               0          0          0          0          0          0
+
+    NX-OS の表は IOS と同一カラム＋末尾 OutDiscards。IOS 表パーサーの name_map が
+    OutDiscards→Tx_Drop まで対応済みなので、そのロジックに委譲する（Xmit-Err→
+    Output_Errors, Rcv-Err→Input_Errors, FCS-Err→FCSErrors, ...）。区切りの
+    ダッシュ行は IOS パーサーが読み飛ばす。
+    """
+    return _parse_cisco_ios(raw_output)
+
+
+# ============================================================
+# Arista EOS パーサー (show interfaces counters errors)
+# ============================================================
+@CounterParser.register("arista")
+def _parse_arista(raw_output: str) -> dict:
+    """Arista EOS の show interfaces counters errors をパース。
+
+    出力例（grounded: Arista EOS。列は Port FCS Align Symbol Rx Runts Giants Tx）:
+    Port               FCS    Align   Symbol       Rx    Runts   Giants       Tx
+    Et1                  6        0        0        4        0        3        0
+    Et2                  0        0        0        0        0        0        0
+
+    列の意味（Arista）: FCS=受信CRC, Align=サイズ不正, Symbol=シンボルエラー,
+    Rx=受信エラー総数, Runts=送信アンダーフロー, Giants=受信オーバーフロー,
+    Tx=送信エラー総数。共通エラー名へマップする。
+    """
+    result = {}
+    name_map = {
+        "FCS": "FCSErrors", "Align": "AlignmentErrors",
+        "Symbol": "SymbolErrors", "Rx": "Input_Errors",
+        "Runts": "Runts", "Giants": "Giants", "Tx": "Output_Errors",
+    }
+    header_cols = None
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        # ヘッダー: "Port" で始まり "FCS" を含む
+        if re.match(r'^Port\s+', s) and "FCS" in s:
+            header_cols = re.findall(r'(\S+)', s)
+            continue
+        if header_cols and not s.startswith("-"):
+            parts = s.split()
+            if len(parts) >= len(header_cols) and re.match(r'^[A-Za-z]', parts[0]):
+                counters = {}
+                for j, col in enumerate(header_cols[1:], 1):
+                    if j < len(parts):
+                        try:
+                            counters[name_map.get(col, col)] = int(parts[j])
+                        except ValueError:
+                            pass
+                result[parts[0]] = counters
     return result
 
 
@@ -2940,75 +3468,213 @@ def _parse_hp_aruba(raw_output: str) -> dict:
 def _parse_nec_ix(raw_output: str) -> dict:
     """NEC IX シリーズの show interface をパース。
 
-    出力例:
-    GigaEthernet0 is up
+    実機(IX2530等)の出力形式:
+    Interface GigaEthernet0.0 is up
       ...
-      Input:  123456 packets, 98765432 bytes
-              0 errors, 0 drops, 0 overruns
-      Output: 654321 packets, 12345678 bytes
-              0 errors, 0 drops, 0 overruns
-              0 collisions
-
-    または show interface GigaEthernet0 の詳細:
-      Input errors:  0 CRC, 0 frame, 0 overrun, 0 abort
-      Output errors: 0 carrier, 0 collisions
+      Logical INTERFACE:
+        Elapsed time after clear counters 19d3h59m54s
+        633599 packets input, 107044856 bytes, 0 errors
+          623922 unicasts, 9677 non-unicasts, 0 unknown protos
+          0 drops, 0 misc errors
+        684361 output requests, 87672379 bytes, 0 errors
+          681299 unicasts, 3062 non-unicasts
+          0 overflows, 0 neighbor unreachable, 0 misc errors
+        1 link-up detected, 0 link-down detected
+      Encapsulation ETHERNET:
+    Interface GigaEthernet1.0 is administratively down
+      ...
     """
     result = {}
-    lines = raw_output.splitlines()
     current_port = None
-    direction = ""
+    direction = ""   # "Rx" (input) / "Tx" (output)
 
-    for line in lines:
-        stripped = line.strip()
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
 
-        # ポートヘッダー "GigaEthernet0 is up"
-        m = re.match(r'^(\S+)\s+is\s+(up|down|administratively)', stripped)
+        # ポートヘッダー: "Interface GigaEthernet0.0 is up/administratively down"
+        m = re.match(r'^Interface\s+(\S+)\s+is\s+', s)
         if m:
             current_port = m.group(1)
             result[current_port] = {}
             direction = ""
             continue
 
+        # show device 出力に入ったら interface パースを停止（別関数で処理）
+        if s.startswith("Device GigaEthernet"):
+            current_port = None
+            continue
+
         if current_port is None:
             continue
 
-        # "Input: 123456 packets, 98765432 bytes"
-        m = re.match(r'^(Input|Output):\s+(\d+)\s+packets,\s+(\d+)\s+bytes', stripped)
+        # 入力: "633599 packets input, 107044856 bytes, 0 errors"
+        m = re.match(r'^(\d+)\s+packets\s+input,\s+(\d+)\s+bytes(?:,\s+(\d+)\s+errors)?', s)
         if m:
-            direction = "Rx" if m.group(1) == "Input" else "Tx"
-            result[current_port][f"{direction}_Pkts"] = int(m.group(2))
-            result[current_port][f"{direction}_Octets"] = int(m.group(3))
+            direction = "Rx"
+            result[current_port]["Rx_Pkts"]   = int(m.group(1))
+            result[current_port]["Rx_Octets"] = int(m.group(2))
+            if m.group(3) is not None:
+                result[current_port]["Rx_Err"] = int(m.group(3))
             continue
 
-        # "0 errors, 0 drops, 0 overruns"
-        if direction and re.match(r'^\d+\s+errors', stripped):
-            pairs = re.findall(r'(\d+)\s+(\w+)', stripped)
-            for val, name in pairs:
-                nmap = {
-                    "errors": f"{direction}_Err",
-                    "drops": f"{direction}_Drop",
-                    "overruns": "Overruns",
-                    "collisions": "Collisions",
-                }
-                mapped = nmap.get(name, f"{direction}_{name.capitalize()}")
-                result[current_port][mapped] = int(val)
+        # 出力: "684361 output requests, 87672379 bytes, 0 errors"
+        m = re.match(r'^(\d+)\s+output\s+requests,\s+(\d+)\s+bytes(?:,\s+(\d+)\s+errors)?', s)
+        if m:
+            direction = "Tx"
+            result[current_port]["Tx_Pkts"]   = int(m.group(1))
+            result[current_port]["Tx_Octets"] = int(m.group(2))
+            if m.group(3) is not None:
+                result[current_port]["Tx_Err"] = int(m.group(3))
             continue
 
-        # 詳細形式 "Input errors:  0 CRC, 0 frame, 0 overrun, 0 abort"
-        m = re.match(r'^(Input|Output)\s+errors:\s+(.+)', stripped)
-        if m:
-            direction = "Rx" if m.group(1) == "Input" else "Tx"
-            pairs = re.findall(r'(\d+)\s+(\w+)', m.group(2))
-            for val, name in pairs:
-                nmap = {
-                    "CRC": "CRCErrors", "frame": "Frame_Errors",
-                    "overrun": "Overruns", "abort": f"{direction}_Abort",
-                    "carrier": "Carrier_Errors", "collisions": "Collisions",
-                }
-                mapped = nmap.get(name, f"{direction}_{name.capitalize()}")
-                result[current_port][mapped] = int(val)
+        # 入力サブ: "0 drops, 0 misc errors"
+        m = re.match(r'^(\d+)\s+drops,\s+(\d+)\s+misc\s+errors', s)
+        if m and direction == "Rx":
+            result[current_port]["Rx_Drop"]    = int(m.group(1))
+            result[current_port]["Rx_MiscErr"] = int(m.group(2))
+            continue
 
+        # 出力サブ: "0 overflows, 0 neighbor unreachable, 0 misc errors"
+        m = re.match(r'^(\d+)\s+overflows,\s+(\d+)\s+neighbor\s+unreachable,\s+(\d+)\s+misc\s+errors', s)
+        if m and direction == "Tx":
+            result[current_port]["Tx_Overflow"]        = int(m.group(1))
+            result[current_port]["Tx_NeighborUnreach"] = int(m.group(2))
+            result[current_port]["Tx_MiscErr"]         = int(m.group(3))
+            continue
+
+        # 入出力サブ: "623922 unicasts, 9677 non-unicasts, 0 unknown protos"
+        m = re.match(r'^(\d+)\s+unicasts,\s+(\d+)\s+non-unicasts(?:,\s+(\d+)\s+unknown\s+protos)?', s)
+        if m and direction:
+            result[current_port][f"{direction}_Unicast"]    = int(m.group(1))
+            result[current_port][f"{direction}_NonUnicast"] = int(m.group(2))
+            if m.group(3) is not None:
+                result[current_port]["Rx_UnknownProto"] = int(m.group(3))
+            continue
+
+        # リンクイベント: "1 link-up detected, 0 link-down detected"
+        m = re.match(r'^(\d+)\s+link-up\s+detected,\s+(\d+)\s+link-down\s+detected', s)
+        if m:
+            result[current_port]["LinkUp_Detected"]   = int(m.group(1))
+            result[current_port]["LinkDown_Detected"] = int(m.group(2))
+            continue
+
+    # カウンターが1つも取れなかった論理IF(Loopback/Null等)は除外
+    result = {p: c for p, c in result.items() if c}
+
+    # show device GigaEthernet<N> の内蔵スイッチHUBポート個別カウンターを統合
+    result.update(_parse_nec_ix_switchhub(raw_output))
     return result
+
+
+def _parse_nec_ix_switchhub(raw_output: str) -> dict:
+    """NEC IX の `show device GigaEthernet<N>` 出力から内蔵スイッチHUBの
+    ポート個別カウンター(CRC errors/collisions)とスイッチ全体統計を抽出する。
+
+    出力例:
+      Device GigaEthernet2 is up
+        GigaEthernet status:
+          Extended card is switching hub
+            Port 1 status is down
+              Full-duplex, 1G b/s, 1000BaseT, MDI
+              VLAN-ID 1, LAG-ID N/A
+              0 CRC errors, 0 collisions
+            ...
+          Statistics:
+            Rx statistics:
+              29519 input frames
+              Rx errors:
+                0 frame errors, 4 internal errors
+                0 no buffers
+            Tx statistics:
+              20171 output frames, 20171 output requests
+              Tx errors:
+                0 frame errors, 0 internal errors
+    """
+    result = {}
+    device = None
+    in_hub = False
+    hub_port = None
+    in_stats = False
+    stats_dir = ""    # "Rx"/"Tx"
+    agg = None        # スイッチ全体集計の擬似ポート名
+
+    for line in raw_output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+
+        m = re.match(r'^Device\s+(GigaEthernet\S+)\s+is\b', s)
+        if m:
+            device = m.group(1)
+            in_hub = False
+            hub_port = None
+            in_stats = False
+            stats_dir = ""
+            agg = None
+            continue
+        if device is None:
+            continue
+
+        if s.startswith("Extended card is switching hub"):
+            in_hub = True
+            in_stats = False
+            continue
+
+        # ハブポート: "Port 1 status is down"
+        m = re.match(r'^Port\s+(\d+)\s+status\s+is\s+(\S+)', s)
+        if m and in_hub:
+            hub_port = m.group(1)
+            result.setdefault(f"{device}-Port{hub_port}", {})
+            continue
+
+        # "0 CRC errors, 0 collisions"
+        m = re.match(r'^(\d+)\s+CRC errors,\s+(\d+)\s+collisions', s)
+        if m and in_hub and hub_port is not None:
+            pname = f"{device}-Port{hub_port}"
+            result.setdefault(pname, {})
+            result[pname]["CRC_Errors"] = int(m.group(1))
+            result[pname]["Collisions"] = int(m.group(2))
+            continue
+
+        # スイッチ全体統計
+        if s.startswith("Statistics:"):
+            in_stats = True
+            in_hub = False
+            hub_port = None
+            agg = f"{device}-Switch全体"
+            result.setdefault(agg, {})
+            continue
+        if in_stats and agg:
+            if s.startswith("Rx statistics"):
+                stats_dir = "Rx"
+                continue
+            if s.startswith("Tx statistics"):
+                stats_dir = "Tx"
+                continue
+            m = re.match(r'^(\d+)\s+input frames', s)
+            if m:
+                result[agg]["Rx_Frames"] = int(m.group(1))
+                continue
+            m = re.match(r'^(\d+)\s+output frames(?:,\s+(\d+)\s+output requests)?', s)
+            if m:
+                result[agg]["Tx_Frames"] = int(m.group(1))
+                if m.group(2) is not None:
+                    result[agg]["Tx_Requests"] = int(m.group(2))
+                continue
+            m = re.match(r'^(\d+)\s+frame errors,\s+(\d+)\s+internal errors', s)
+            if m and stats_dir:
+                result[agg][f"{stats_dir}_FrameErr"]    = int(m.group(1))
+                result[agg][f"{stats_dir}_InternalErr"] = int(m.group(2))
+                continue
+            m = re.match(r'^(\d+)\s+no buffers', s)
+            if m and stats_dir:
+                result[agg][f"{stats_dir}_NoBuffer"] = int(m.group(1))
+                continue
+
+    # 空ポートは除外
+    return {p: c for p, c in result.items() if c}
 
 
 # ============================================================
@@ -3484,6 +4150,26 @@ class MailSender:
 # ============================================================
 # 履歴管理・差分分析
 # ============================================================
+def _counter_delta(val: int, prev_val: int) -> int:
+    """カウンター増分を巻き戻り(ラップ/機器再起動)補正して非負で返す（v2.3.34）。
+
+    機器の CRC/エラーカウンター等が上限で 32/64bit ラップする、または機器再起動で
+    リセットされると `val - prev_val` が負になり、extract_error_deltas が d<=0 を無言
+    除外して**巻き戻り後に発生した新規エラーを見逃す**（境界値試験で発見）。
+    - 通常(val>=prev): そのまま val-prev。
+    - 巻き戻り(val<prev): 32/64bit ラップとして +width を試み、補正増分が元カウンタ幅内
+      (< prev)なら妥当なラップとして採用。説明できない後退は機器再起動(リセット)とみなし、
+      再起動後の現在値 val を増分として報告（＝エラーを隠さない）。"""
+    d = val - prev_val
+    if d >= 0:
+        return d
+    width = 2**32 if prev_val < 2**32 else 2**64
+    wrapped = val + width - prev_val
+    if 0 <= wrapped < prev_val:      # 妥当なラップ増分
+        return wrapped
+    return val                        # 再起動(カウンタリセット) → 現在値を増分とみなす
+
+
 class HistoryManager:
     """取得結果の履歴保存と前回比較を担当"""
 
@@ -3585,7 +4271,7 @@ class HistoryManager:
                     port_delta[name] = {
                         "current": val,
                         "previous": prev_val,
-                        "delta": val - prev_val,
+                        "delta": _counter_delta(val, prev_val),  # 巻き戻り補正で負→非負
                     }
                 else:
                     port_delta[name] = {
@@ -3711,12 +4397,13 @@ class ConfigBackupManager:
     STATE_FILE = CONFIG_DIR / "backup_state.json"
     # 各機器の最終バックアップ時刻を記録 (頻度判定用)
 
-    MODES = ["off", "always", "daily", "weekly"]
+    MODES = ["off", "always", "daily", "weekly", "monthly"]
     MODE_LABELS = {
         "off":    "無効",
         "always": "毎回",
         "daily":  "1日1回",
         "weekly": "週1回",
+        "monthly": "月1回",
     }
 
     @staticmethod
@@ -3768,7 +4455,7 @@ class ConfigBackupManager:
         """指定機器をこのタイミングでバックアップすべきか。
         source="auto" の場合は前回の自動取得からの経過で判定（手動取得を無視）。
         """
-        if mode not in ("always", "daily", "weekly"):
+        if mode not in ("always", "daily", "weekly", "monthly"):
             return False
         if mode == "always":
             return True
@@ -3803,7 +4490,54 @@ class ConfigBackupManager:
             return elapsed >= timedelta(hours=24)
         if mode == "weekly":
             return elapsed >= timedelta(days=7)
+        if mode == "monthly":
+            return elapsed >= timedelta(days=30)
         return True
+
+    @staticmethod
+    def _normalize_for_diff(text: str) -> str:
+        """設定変更検知のための正規化。タイムスタンプ・カウンター等の動的行を除去し、
+        FortiGate等が表示のたびに別ソルトで再暗号化する値
+        (ENC暗号値・複数行の秘密鍵/証明書ブロック)をマスクして、
+        『設定変更なしなのに差分が出る』誤検知を防ぐ。"""
+        import re
+        skip_patterns = (
+            # FortiGate: 統計・タイムスタンプ系
+            r'^\s*set\s+(bytes|packets|pkts|stats|last-)',
+            r'^\s*#\s*(config-version|buildno|global_vdom)',
+            r'^\s*set\s+uuid\s+',
+            # 一般: コメント行のタイムスタンプ
+            r'^!\s*Last\s+configuration',
+            r'^!\s*\d{4}-\d{2}-\d{2}',
+        )
+        # 表示のたびに再暗号化され得る複数行の機微フィールド
+        multiline_fields = (
+            "private-key", "certificate", "ca", "csr",
+            "public-key", "ssl-certificate",
+        )
+        out = []
+        in_block = False
+        for line in text.splitlines():
+            if in_block:
+                # 閉じ引用符が来るまでブロック内は無視
+                if line.rstrip().endswith('"'):
+                    in_block = False
+                continue
+            if any(re.search(p, line, re.I) for p in skip_patterns):
+                continue
+            indent = line[:len(line) - len(line.lstrip())]
+            stripped = line.strip()
+            m = re.match(r'set\s+(\S+)\s+"(.*)$', stripped)
+            if m and m.group(1) in multiline_fields:
+                out.append(f'{indent}set {m.group(1)} "<MASKED>"')
+                # 同一行で閉じていなければ複数行ブロック開始
+                if not m.group(2).rstrip().endswith('"'):
+                    in_block = True
+                continue
+            # 単一行のENC暗号値をマスク（毎回ソルトが変わるため）
+            line = re.sub(r'(\bENC\s+)\S+', r'\1<MASKED>', line)
+            out.append(line)
+        return "\n".join(out)
 
     @staticmethod
     def _mark_backed_up(device_name: str, host: str, source: str = "manual"):
@@ -3887,17 +4621,22 @@ class ConfigBackupManager:
             # Diff
             if prev_text is not None and prev_text != config_text:
                 import difflib
-                prev_lines = prev_text.splitlines()
-                new_lines = config_text.splitlines()
-                diff_lines = list(difflib.unified_diff(
-                    prev_lines, new_lines, lineterm="", n=0))
-                added = sum(1 for l in diff_lines
-                             if l.startswith("+") and not l.startswith("+++"))
-                removed = sum(1 for l in diff_lines
-                               if l.startswith("-") and not l.startswith("---"))
-                info["changed"] = True
-                info["added"] = added
-                info["removed"] = removed
+
+                prev_cmp = ConfigBackupManager._normalize_for_diff(prev_text)
+                new_cmp  = ConfigBackupManager._normalize_for_diff(config_text)
+
+                if prev_cmp != new_cmp:
+                    prev_lines = prev_cmp.splitlines()
+                    new_lines  = new_cmp.splitlines()
+                    diff_lines = list(difflib.unified_diff(
+                        prev_lines, new_lines, lineterm="", n=0))
+                    added = sum(1 for l in diff_lines
+                                if l.startswith("+") and not l.startswith("+++"))
+                    removed = sum(1 for l in diff_lines
+                                  if l.startswith("-") and not l.startswith("---"))
+                    info["changed"] = True
+                    info["added"]   = added
+                    info["removed"] = removed
 
         except Exception as e:
             info["error"] = str(e)
@@ -4045,12 +4784,13 @@ class DeviceLogManager:
     MAX_VERSIONS = 30
     STATE_FILE = CONFIG_DIR / "devlog_state.json"
 
-    MODES = ["off", "always", "daily", "weekly"]
+    MODES = ["off", "always", "daily", "weekly", "monthly"]
     MODE_LABELS = {
         "off":    "無効",
         "always": "毎回",
         "daily":  "1日1回",
         "weekly": "週1回",
+        "monthly": "月1回",
     }
 
     KIND_LABELS = {
@@ -4126,50 +4866,64 @@ class DeviceLogManager:
         return f"{kind}|{device_name}|{host}"
 
     @staticmethod
+    @staticmethod
+    def should_retrieve_now_reason(kind: str, device_name: str, host: str,
+                                   mode: str, source: str = "manual"):
+        """(取得すべきか: bool, 理由: str) を返す。理由はログ可視化用。
+        判定基準は should_retrieve_now と同一。"""
+        label = DeviceLogManager.MODE_LABELS.get(mode, mode)
+        if mode not in ("always", "daily", "weekly", "monthly"):
+            return False, f"mode={label}(対象外)→スキップ"
+        if mode == "always":
+            return True, f"mode={label}→取得"
+        state = DeviceLogManager._load_state()
+        key = DeviceLogManager._state_key(kind, device_name, host)
+        entry = state.get(key)
+        if not entry:
+            return True, f"mode={label}/前回記録なし→取得"
+        if isinstance(entry, str):
+            last_str = entry
+        elif source == "auto":
+            last_str = entry.get("auto")
+        else:
+            t_m, t_a = entry.get("manual"), entry.get("auto")
+            last_str = max(t_m, t_a) if (t_m and t_a) else (t_m or t_a)
+        if not last_str:
+            return True, f"mode={label}/前回({source})記録なし→取得"
+        try:
+            last_dt = datetime.fromisoformat(last_str)
+        except (ValueError, TypeError):
+            return True, f"mode={label}/前回時刻が不正→取得"
+        now = datetime.now()
+        # 暦の区切りで判定する（ローリング経過時間だと機器ごとに取得日がバラけ、
+        # 毎日どれかが期限を迎えて結局毎日届くため）。
+        #   daily   : 暦日が変わったら取得（1日1回）
+        #   weekly  : ISO週(月曜起点)が変わったら取得 → 週の最初の収集で全機器一斉
+        #   monthly : 暦月が変わったら取得
+        if mode == "daily":
+            do = (last_dt.date() != now.date())
+            unit = "日"
+        elif mode == "weekly":
+            do = (last_dt.isocalendar()[:2] != now.isocalendar()[:2])  # (ISO年, ISO週)
+            unit = "週"
+        else:  # monthly
+            do = ((last_dt.year, last_dt.month) != (now.year, now.month))
+            unit = "月"
+        days = (now - last_dt).total_seconds() / 86400.0
+        when = last_dt.strftime("%m-%d %H:%M")
+        return do, (f"mode={label}/前回{when}({source})/経過{days:.1f}日"
+                    f"/同一{unit}内={'No' if do else 'Yes'}→{'取得' if do else 'スキップ'}")
+
+    @staticmethod
     def should_retrieve_now(kind: str, device_name: str, host: str,
                              mode: str, source: str = "manual") -> bool:
         """指定機器のこの種別をこのタイミングで取得すべきか。
         source="auto" の場合は前回の自動取得からの経過で判定（手動取得を無視）。
         source="manual" の場合は前回の取得（手動・自動問わず）からの経過で判定。
         """
-        if mode not in ("always", "daily", "weekly"):
-            return False
-        if mode == "always":
-            return True
-        state = DeviceLogManager._load_state()
-        key = DeviceLogManager._state_key(kind, device_name, host)
-        entry = state.get(key)
-        if not entry:
-            return True
-
-        # 旧フォーマット（文字列）との後方互換
-        if isinstance(entry, str):
-            last_str = entry
-        else:
-            # 新フォーマット: {"manual": "...", "auto": "..."}
-            if source == "auto":
-                last_str = entry.get("auto")  # 自動は自動の最終時刻のみ参照
-            else:
-                # 手動は直近の任意取得時刻を参照
-                t_manual = entry.get("manual")
-                t_auto   = entry.get("auto")
-                if t_manual and t_auto:
-                    last_str = max(t_manual, t_auto)
-                else:
-                    last_str = t_manual or t_auto
-
-        if not last_str:
-            return True
-        try:
-            last_dt = datetime.fromisoformat(last_str)
-        except (ValueError, TypeError):
-            return True
-        elapsed = datetime.now() - last_dt
-        if mode == "daily":
-            return elapsed >= timedelta(hours=24)
-        if mode == "weekly":
-            return elapsed >= timedelta(days=7)
-        return True
+        do, _ = DeviceLogManager.should_retrieve_now_reason(
+            kind, device_name, host, mode, source)
+        return do
 
     @staticmethod
     def _mark_retrieved(kind: str, device_name: str, host: str,
@@ -4433,6 +5187,114 @@ class LogAnalyzer:
     ]
 
     @staticmethod
+    def pair_link_events(analysis: dict) -> list:
+        """
+        linkdown / linkup 行をペアリングしてポートイベントリストを返す。
+        戻り値: [
+          {"port": str, "down_time": str, "up_time": str|None,
+           "duration": str, "status": "recovered"|"down"},
+          ...
+        ]
+        """
+        import re
+        from datetime import datetime
+
+        # タイムスタンプ抽出パターン（Allied Telesis / Cisco / 一般的な形式）
+        _TS_PATTERNS = [
+            r'(\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}:\d{2})',  # 2026-05-22 13:24:51
+            r'(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})',                  # May 22 13:24:51
+            r'(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}:\d{2})',         # 5/22/2026 13:24:51
+        ]
+        _TS_FMTS = [
+            ('%Y-%m-%d %H:%M:%S', '%Y/%m/%d %H:%M:%S'),
+            ('%b %d %H:%M:%S',),
+            ('%m/%d/%Y %H:%M:%S',),
+        ]
+        # ポート名抽出
+        _PORT_RE = re.compile(
+            r'(?:port|interface|if|Port|eth|gi|fa|te)\s*'
+            r'([\d./]+(?:\.\d+)*)',
+            re.IGNORECASE)
+
+        def _extract_ts(line):
+            for pat, fmts in zip(_TS_PATTERNS, _TS_FMTS):
+                m = re.search(pat, line, re.I)
+                if m:
+                    ts_str = m.group(1)
+                    for fmt in fmts:
+                        try:
+                            return datetime.strptime(ts_str, fmt), ts_str
+                        except Exception:
+                            pass
+            return None, ""
+
+        def _extract_port(line):
+            m = _PORT_RE.search(line)
+            return m.group(0).strip() if m else "不明"
+
+        def _fmt_duration(secs):
+            if secs < 60:
+                return f"{int(secs)}秒"
+            elif secs < 3600:
+                return f"{int(secs//60)}分{int(secs%60)}秒"
+            else:
+                h = int(secs // 3600)
+                m = int((secs % 3600) // 60)
+                return f"{h}時間{m}分"
+
+        # down イベントをポートごとに収集
+        down_events: dict[str, list] = {}
+        for line in analysis.get("linkdown", []):
+            ts, ts_str = _extract_ts(line)
+            port = _extract_port(line)
+            down_events.setdefault(port, []).append((ts, ts_str, line))
+
+        # up イベントをポートごとに収集
+        up_events: dict[str, list] = {}
+        for line in analysis.get("linkup", []):
+            ts, ts_str = _extract_ts(line)
+            port = _extract_port(line)
+            up_events.setdefault(port, []).append((ts, ts_str, line))
+
+        events = []
+        # ポートごとにダウン→アップをペアリング
+        all_ports = set(down_events) | set(up_events)
+        for port in sorted(all_ports):
+            downs = sorted(down_events.get(port, []), key=lambda x: x[0] or __import__('datetime').datetime.min)
+            ups   = sorted(up_events.get(port,   []), key=lambda x: x[0] or __import__('datetime').datetime.min)
+
+            used_ups = set()
+            for d_ts, d_str, d_line in downs:
+                # このダウンより後の最初のアップを探す
+                matched_up = None
+                for i, (u_ts, u_str, u_line) in enumerate(ups):
+                    if i in used_ups:
+                        continue
+                    if d_ts is None or u_ts is None or u_ts >= d_ts:
+                        matched_up = (i, u_ts, u_str)
+                        break
+
+                if matched_up:
+                    ui, u_ts, u_str = matched_up
+                    used_ups.add(ui)
+                    if d_ts and u_ts:
+                        secs = (u_ts - d_ts).total_seconds()
+                        dur = _fmt_duration(secs)
+                    else:
+                        dur = "不明"
+                    events.append({
+                        "port": port, "down_time": d_str, "up_time": u_str,
+                        "duration": dur, "status": "recovered",
+                    })
+                else:
+                    events.append({
+                        "port": port, "down_time": d_str, "up_time": None,
+                        "duration": "—", "status": "down",
+                    })
+
+        return events
+
+    @staticmethod
     def analyze(log_text: str) -> dict:
         """
         ログテキストを解析してカテゴリ別の行リストを返す。
@@ -4479,6 +5341,22 @@ class LogAnalyzer:
     def has_events(analysis: dict) -> bool:
         """いずれかのカテゴリにイベントがあるか"""
         return any(analysis.get(k) for k, _ in LogAnalyzer.CATEGORIES)
+
+    # 「重大」とみなすカテゴリ（全体ログからも拾う対象）
+    SEVERE_KEYS = ("critical", "error", "linkdown", "authfail")
+
+    @staticmethod
+    def severe_from_full(full_text: str, exclude_stripped: set) -> dict:
+        """全体ログから重大カテゴリ(critical/error/linkdown/authfail)を抽出し、
+        exclude_stripped(=新規行のstrip済み集合)に含まれない行＝既存分だけ返す。
+        戻り値: {cat: [行...]} （該当が無いカテゴリは含めない）"""
+        full = LogAnalyzer.analyze(full_text)  # 行はstrip済みで返る
+        out = {}
+        for k in LogAnalyzer.SEVERE_KEYS:
+            existing = [l for l in full.get(k, []) if l not in exclude_stripped]
+            if existing:
+                out[k] = existing
+        return out
 
     @staticmethod
     def summary_text(device: str, analysis: dict) -> str:
@@ -5048,19 +5926,48 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
             log_analyses = []
             for r in results:
                 log_text = ""
+                prev_text = ""
+                syslog_info = None
                 for key in ("syslog", "techlog", "infolog"):
                     info = r.get(key)
                     if info and info.get("saved") and info.get("file"):
                         try:
                             log_text = Path(info["file"]).read_text(
                                 encoding="utf-8", errors="replace")
+                            syslog_info = info
                             break
                         except Exception:
                             pass
                 if not log_text:
                     continue
-                analysis = LogAnalyzer.analyze(log_text)
-                if LogAnalyzer.has_events(analysis):
+                if syslog_info and syslog_info.get("prev_file"):
+                    prev_path = Path(syslog_info["file"]).parent / syslog_info["prev_file"]
+                    try:
+                        prev_text = prev_path.read_text(
+                            encoding="utf-8", errors="replace")
+                    except Exception:
+                        pass
+                if prev_text:
+                    prev_lines_set = set(prev_text.splitlines())
+                    diff_lines = [l for l in log_text.splitlines()
+                                  if l.strip() and l not in prev_lines_set]
+                    diff_text = chr(10).join(diff_lines)
+                    is_diff = True
+                else:
+                    diff_lines = []
+                    diff_text = log_text
+                    is_diff = False
+                analysis = LogAnalyzer.analyze(diff_text)
+                analysis["_is_diff"]   = is_diff
+                analysis["_all_lines"] = len(log_text.splitlines())
+                analysis["_new_lines"] = len(diff_text.splitlines()) if is_diff else None
+                analysis["_new_line_list"] = [l.strip() for l in diff_lines] if is_diff else []
+                if is_diff:
+                    _new_set = set(l.strip() for l in diff_lines)
+                    analysis["_severe_existing"] = LogAnalyzer.severe_from_full(log_text, _new_set)
+                else:
+                    analysis["_severe_existing"] = {}
+                if LogAnalyzer.has_events(analysis) or is_diff:
                     log_analyses.append((r, analysis))
 
             if log_analyses:
@@ -5086,10 +5993,70 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
 
                 for r, analysis in log_analyses:
                     vn = VENDORS.get(r.get("vendor", ""), {}).get("name", "")
+                    is_diff   = analysis.get("_is_diff", False)
+                    all_lines = analysis.get("_all_lines", analysis.get("total_lines", 0))
+                    new_lines = analysis.get("_new_lines")
+                    if is_diff and new_lines is not None:
+                        diff_label = f"新規: {new_lines}行 / 全体: {all_lines}行（前回比差分）"
+                    else:
+                        diff_label = f"総行数: {all_lines}行（初回/前回ファイルなし）"
                     story.append(Paragraph(
-                        f"■ {r['device']} ({r['host']})  [{vn}]  "
-                        f"総行数: {analysis['total_lines']}行", st_body))
+                        f"■ {r['device']} ({r['host']})  [{vn}]  {diff_label}", st_body))
 
+                    # ── ポートリンクイベント ──────────────────
+                    link_events = LogAnalyzer.pair_link_events(analysis)
+                    if link_events:
+                        st_ev_hdr = ParagraphStyle(
+                            "_evhdr", fontName=jp, fontSize=9, leading=12,
+                            textColor=colors.white, leftIndent=4, spaceBefore=4,
+                            backColor=colors.HexColor("#1a365d"))
+                        story.append(Paragraph(
+                            f"  🔌 ポートリンクイベント  ({len(link_events)}件)",
+                            st_ev_hdr))
+
+                        from reportlab.platypus import Table, TableStyle
+                        from reportlab.lib import colors as rl_colors
+
+                        tbl_data = [["ポート", "ダウン時刻", "復旧時刻", "ダウン時間", "状態"]]
+                        for ev in link_events:
+                            status_str = "✅ 復旧済み" if ev["status"] == "recovered" else "⚠ 未復旧"
+                            tbl_data.append([
+                                ev["port"],
+                                ev["down_time"] or "—",
+                                ev["up_time"]   or "—",
+                                ev["duration"],
+                                status_str,
+                            ])
+
+                        ev_tbl = Table(tbl_data,
+                                       colWidths=[35*mm, 45*mm, 45*mm, 28*mm, 25*mm])
+                        ts_cmds = [
+                            ("FONTNAME",     (0,0), (-1,-1), jp),
+                            ("FONTSIZE",     (0,0), (-1,-1), 8),
+                            ("GRID",         (0,0), (-1,-1), 0.5,
+                             rl_colors.HexColor("#a0aec0")),
+                            ("BACKGROUND",   (0,0), (-1,0),
+                             rl_colors.HexColor("#2b6cb0")),
+                            ("TEXTCOLOR",    (0,0), (-1,0), rl_colors.white),
+                            ("ROWBACKGROUNDS",(0,1),(-1,-1),
+                             [rl_colors.white, rl_colors.HexColor("#fafbfc")]),
+                            ("VALIGN",       (0,0), (-1,-1), "MIDDLE"),
+                            ("TOPPADDING",   (0,0), (-1,-1), 3),
+                            ("BOTTOMPADDING",(0,0), (-1,-1), 3),
+                            ("LEFTPADDING",  (0,0), (-1,-1), 4),
+                        ]
+                        # 未復旧行を赤背景に
+                        for i, ev in enumerate(link_events, 1):
+                            if ev["status"] == "down":
+                                ts_cmds.append(("BACKGROUND", (0,i), (-1,i),
+                                                rl_colors.HexColor("#fff5f5")))
+                                ts_cmds.append(("TEXTCOLOR", (4,i), (4,i),
+                                                rl_colors.HexColor("#cc0000")))
+                        ev_tbl.setStyle(TableStyle(ts_cmds))
+                        story.append(ev_tbl)
+                        story.append(Spacer(1, 2*mm))
+
+                    # ── 通常カテゴリ ──────────────────────────
                     for key, label in LogAnalyzer.CATEGORIES:
                         lines = analysis.get(key, [])
                         if not lines:
@@ -5107,6 +6074,47 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
                         if len(lines) > 50:
                             story.append(Paragraph(
                                 f"  …他 {len(lines)-50} 件（省略）", st_log_line))
+
+                    # ── ⚠ 全体からの重大イベント（差分外・既存ログ含む）──
+                    severe_existing = analysis.get("_severe_existing", {})
+                    if severe_existing:
+                        total_sev = sum(len(v) for v in severe_existing.values())
+                        st_sev_hdr = ParagraphStyle(
+                            "_sevhdr", fontName=jp, fontSize=9, leading=12,
+                            textColor=colors.white, leftIndent=4, spaceBefore=4,
+                            backColor=colors.HexColor("#8b0000"))
+                        story.append(Paragraph(
+                            f"  ⚠ 全体からの重大イベント（差分外・既存ログ含む / {total_sev}件）",
+                            st_sev_hdr))
+                        sev_labels = dict(LogAnalyzer.CATEGORIES)
+                        for k in LogAnalyzer.SEVERE_KEYS:
+                            lns = severe_existing.get(k, [])
+                            if not lns:
+                                continue
+                            story.append(Paragraph(
+                                f"  {sev_labels.get(k, k)}（{len(lns)}件）", st_log_line))
+                            for log_line in lns[:30]:
+                                safe = log_line.replace("&", "&amp;").replace("<", "&lt;")
+                                story.append(Paragraph(safe, st_log_line))
+                            if len(lns) > 30:
+                                story.append(Paragraph(
+                                    f"  …他 {len(lns)-30} 件（省略）", st_log_line))
+
+                    # ── 🆕 新規ログ全文（分類対象外も含め内容を確認）──
+                    new_list = analysis.get("_new_line_list", [])
+                    if new_list:
+                        st_new_hdr = ParagraphStyle(
+                            "_newhdr", fontName=jp, fontSize=9, leading=12,
+                            textColor=colors.white, leftIndent=4, spaceBefore=4,
+                            backColor=colors.HexColor("#2f5233"))
+                        story.append(Paragraph(
+                            f"  🆕 新規ログ全文 ({len(new_list)}行)", st_new_hdr))
+                        for log_line in new_list[:120]:
+                            safe = log_line.replace("&", "&amp;").replace("<", "&lt;")
+                            story.append(Paragraph(safe, st_log_line))
+                        if len(new_list) > 120:
+                            story.append(Paragraph(
+                                f"  …他 {len(new_list)-120} 行（省略）", st_log_line))
 
                     story.append(Spacer(1, 4*mm))
 
@@ -5320,8 +6328,8 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
                     ws_dbg.append([f"ベンダー: {r.get('vendor', '')}"])
                     ws_dbg.append([f"出力文字数: {len(r['output'])}"])
                     ws_dbg.append([])
-                    ws_dbg.append(["--- 生出力（抜粋: 先頭100行） ---"])
-                    for line in r["output"].splitlines()[:100]:
+                    ws_dbg.append(["--- 生出力（抜粋: 先頭2000行） ---"])
+                    for line in r["output"].splitlines()[:2000]:
                         ws_dbg.append([line])
                     continue
 
@@ -5483,20 +6491,57 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
             log_analyses = []
             for r in results:
                 log_text = ""
+                prev_text = ""
+                syslog_info = None
                 for key in ("syslog", "techlog", "infolog"):
                     info = r.get(key)
                     if info and info.get("saved") and info.get("file"):
                         try:
                             log_text = Path(info["file"]).read_text(
                                 encoding="utf-8", errors="replace")
+                            syslog_info = info
                             break
                         except Exception:
                             pass
                 if not log_text:
                     continue
-                analysis = LogAnalyzer.analyze(log_text)
-                if LogAnalyzer.has_events(analysis):
-                    log_analyses.append((r, analysis))
+
+                # 前回ログを読み込んで差分を取る
+                is_diff = False
+                if syslog_info and syslog_info.get("prev_file"):
+                    prev_path = Path(syslog_info["file"]).parent / syslog_info["prev_file"]
+                    try:
+                        prev_text = prev_path.read_text(
+                            encoding="utf-8", errors="replace")
+                    except Exception:
+                        pass
+
+                if prev_text:
+                    # 前回ログにない行だけ抽出（新規イベントのみ解析）
+                    prev_lines = set(prev_text.splitlines())
+                    new_lines  = [l for l in log_text.splitlines()
+                                  if l.strip() and l not in prev_lines]
+                    diff_text  = chr(10).join(new_lines)
+                    is_diff    = True
+                else:
+                    new_lines  = []
+                    diff_text  = log_text
+                    is_diff    = False
+
+                analysis = LogAnalyzer.analyze(diff_text)
+                analysis["_is_diff"]   = is_diff
+                analysis["_prev_file"] = syslog_info.get("prev_file", "") if syslog_info else ""
+                analysis["_all_lines"] = len(log_text.splitlines())
+                analysis["_new_lines"] = len(diff_text.splitlines()) if is_diff else None
+                # 新規行の実テキスト（内容を確認できるように保持）
+                analysis["_new_line_list"] = [l.strip() for l in new_lines] if is_diff else []
+                # A+重大全体スキャン: 既存行に埋もれた重大イベントも拾う
+                if is_diff:
+                    new_set = set(l.strip() for l in new_lines)
+                    analysis["_severe_existing"] = LogAnalyzer.severe_from_full(log_text, new_set)
+                else:
+                    analysis["_severe_existing"] = {}
+                log_analyses.append((r, analysis))
 
             if log_analyses:
                 ws_log = wb.create_sheet(title="ログ解析")
@@ -5517,19 +6562,76 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
 
                 for r, analysis in log_analyses:
                     vn = VENDORS.get(r.get("vendor", ""), {}).get("name", "")
-                    # 機器ヘッダー行
+                    is_diff   = analysis.get("_is_diff", False)
+                    all_lines = analysis.get("_all_lines", analysis.get("total_lines", 0))
+                    new_lines = analysis.get("_new_lines")
+                    prev_file = analysis.get("_prev_file", "")
+                    if is_diff and new_lines is not None:
+                        diff_label = f"新規: {new_lines}行 / 全体: {all_lines}行  (前回比差分)"
+                    else:
+                        diff_label = f"総行数: {all_lines}行  (初回取得または前回ファイルなし)"
                     dev_row = ws_log.max_row + 1
-                    ws_log.append([f"■ {r['device']} ({r['host']})  [{vn}]  "
-                                   f"総行数: {analysis['total_lines']}行"])
+                    ws_log.append([f"■ {r['device']} ({r['host']})  [{vn}]  {diff_label}"])
                     dev_cell = ws_log.cell(row=dev_row, column=1)
                     dev_cell.font = Font(name="Arial", size=11, bold=True, color="FFFFFF")
                     dev_cell.fill = PatternFill(start_color="1E3A5F", fill_type="solid")
                     try:
                         ws_log.merge_cells(
                             start_row=dev_row, start_column=1,
-                            end_row=dev_row, end_column=3)
+                            end_row=dev_row, end_column=6)
                     except Exception:
                         pass
+
+                    # ── ポートリンクイベント ──────────────────
+                    link_events = LogAnalyzer.pair_link_events(analysis)
+                    if link_events:
+                        ev_hdr_row = ws_log.max_row + 1
+                        ws_log.append(["  🔌 ポートリンクイベント",
+                                       f"({len(link_events)}件)"])
+                        ev_hdr_cell = ws_log.cell(row=ev_hdr_row, column=1)
+                        ev_hdr_cell.font = Font(name="Arial", bold=True, color="FFFFFF")
+                        ev_hdr_cell.fill = PatternFill(start_color="2B6CB0", fill_type="solid")
+                        try:
+                            ws_log.merge_cells(
+                                start_row=ev_hdr_row, start_column=1,
+                                end_row=ev_hdr_row, end_column=6)
+                        except Exception:
+                            pass
+
+                        # 列ヘッダー
+                        col_hdr_row = ws_log.max_row + 1
+                        ws_log.append(["", "ポート", "ダウン時刻",
+                                       "復旧時刻", "ダウン時間", "状態"])
+                        for col in range(2, 7):
+                            c = ws_log.cell(row=col_hdr_row, column=col)
+                            c.font = Font(name="Arial", bold=True, color="FFFFFF", size=9)
+                            c.fill = PatternFill(start_color="4A7FB5", fill_type="solid")
+                            c.alignment = Alignment(horizontal="center")
+
+                        # イベント行
+                        for ev in link_events:
+                            status_str = "✅ 復旧済み" if ev["status"] == "recovered" else "⚠ 未復旧"
+                            ev_row = ws_log.max_row + 1
+                            ws_log.append(["",
+                                           ev["port"],
+                                           ev["down_time"] or "—",
+                                           ev["up_time"]   or "—",
+                                           ev["duration"],
+                                           status_str])
+                            for col in range(2, 7):
+                                c = ws_log.cell(row=ev_row, column=col)
+                                c.font = Font(name="Meiryo", size=9)
+                                c.alignment = Alignment(horizontal="center")
+                            if ev["status"] == "down":
+                                for col in range(2, 7):
+                                    c = ws_log.cell(row=ev_row, column=col)
+                                    c.fill = PatternFill(
+                                        start_color="FFF5F5", fill_type="solid")
+                                ws_log.cell(row=ev_row, column=6).font = Font(
+                                    name="Meiryo", size=9,
+                                    color="CC0000", bold=True)
+
+                        ws_log.append([])
 
                     for key, label in LogAnalyzer.CATEGORIES:
                         lines = analysis.get(key, [])
@@ -5560,10 +6662,63 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
                         if len(lines) > 100:
                             ws_log.append(["", f"  …他 {len(lines) - 100} 件（省略）"])
 
+                    # ── ⚠ 全体からの重大イベント（差分外・既存ログ含む）──
+                    severe_existing = analysis.get("_severe_existing", {})
+                    if severe_existing:
+                        total_sev = sum(len(v) for v in severe_existing.values())
+                        sev_hdr_row = ws_log.max_row + 1
+                        ws_log.append([f"  ⚠ 全体からの重大イベント（差分外・既存ログ含む / {total_sev}件）"])
+                        shc = ws_log.cell(row=sev_hdr_row, column=1)
+                        shc.font = Font(name="Arial", bold=True, color="FFFFFF")
+                        shc.fill = PatternFill(start_color="8B0000", fill_type="solid")
+                        try:
+                            ws_log.merge_cells(start_row=sev_hdr_row, start_column=1,
+                                               end_row=sev_hdr_row, end_column=6)
+                        except Exception:
+                            pass
+                        sev_labels = dict(LogAnalyzer.CATEGORIES)
+                        for k in LogAnalyzer.SEVERE_KEYS:
+                            lns = severe_existing.get(k, [])
+                            if not lns:
+                                continue
+                            ws_log.append(["", f"{sev_labels.get(k, k)} ({len(lns)}件)"])
+                            lblc = ws_log.cell(row=ws_log.max_row, column=2)
+                            lblc.font = Font(name="Arial", size=9, bold=True, color="8B0000")
+                            for log_line in lns[:50]:
+                                ws_log.append(["", log_line])
+                                lc = ws_log.cell(row=ws_log.max_row, column=2)
+                                lc.font = Font(name="Courier New", size=9)
+                            if len(lns) > 50:
+                                ws_log.append(["", f"  …他 {len(lns) - 50} 件（省略）"])
+
+                    # ── 🆕 新規ログ全文（分類対象外も含め内容を確認できるように）──
+                    new_list = analysis.get("_new_line_list", [])
+                    if new_list:
+                        nl_hdr_row = ws_log.max_row + 1
+                        ws_log.append([f"  🆕 新規ログ全文 ({len(new_list)}行)"])
+                        nhc = ws_log.cell(row=nl_hdr_row, column=1)
+                        nhc.font = Font(name="Arial", bold=True, color="FFFFFF")
+                        nhc.fill = PatternFill(start_color="2F5233", fill_type="solid")
+                        try:
+                            ws_log.merge_cells(start_row=nl_hdr_row, start_column=1,
+                                               end_row=nl_hdr_row, end_column=6)
+                        except Exception:
+                            pass
+                        for log_line in new_list[:200]:
+                            ws_log.append(["", log_line])
+                            lc = ws_log.cell(row=ws_log.max_row, column=2)
+                            lc.font = Font(name="Courier New", size=9)
+                        if len(new_list) > 200:
+                            ws_log.append(["", f"  …他 {len(new_list) - 200} 行（省略）"])
+
                     ws_log.append([])  # 機器間空行
 
                 ws_log.column_dimensions["A"].width = 5
-                ws_log.column_dimensions["B"].width = 120
+                ws_log.column_dimensions["B"].width = 30
+                ws_log.column_dimensions["C"].width = 22
+                ws_log.column_dimensions["D"].width = 22
+                ws_log.column_dimensions["E"].width = 14
+                ws_log.column_dimensions["F"].width = 14
                 ws_log.freeze_panes = "A5"
                 wb.move_sheet(ws_log, offset=-len(wb.sheetnames) + 3)
 
@@ -5623,7 +6778,7 @@ pre {{ background: #141414; padding: 12px; border-radius: 4px; overflow-x: auto;
                 n_delta = sum(
                     1 for port, cs in errors.items()
                     for cn in cs
-                    if delta_all.get(port, {}).get(cn, {}).get("delta", 0) > 0
+                    if (delta_all.get(port, {}).get(cn, {}).get("delta") or 0) > 0
                 )
                 delta_tag = f" / 前回比+{n_delta}件" if n_delta else ""
                 lines.append(f"  ⚠ {r['device']} ({r['host']}){vtag}{time_tag} — エラーカウンター {n}件{delta_tag}{prev_note}")
@@ -6249,6 +7404,83 @@ new Chart(document.getElementById('chart_{idx}'), {{
 # ============================================================
 # メインGUI
 # ============================================================
+def _dark_titlebar(window):
+    """Windowsのタイトルバー(最小化/最大化/閉じるの行)をダーク化する。
+    Windows以外・未対応OSでは何もしない（try/except安全）。"""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        try:
+            window.update_idletasks()
+        except Exception:
+            pass
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        # イミーシブ・ダークモード（20=Win10 1903+/Win11、19=旧Win10）
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            try:
+                if dwm.DwmSetWindowAttribute(
+                        hwnd, attr, ctypes.byref(val),
+                        ctypes.sizeof(val)) == 0:
+                    break
+            except Exception:
+                continue
+        # キャプション色（Win11 22000+ のみ・失敗無視）BG_DARK(#0a0a0a)
+        try:
+            colorref = ctypes.c_int((0x0a << 16) | (0x0a << 8) | 0x0a)
+            dwm.DwmSetWindowAttribute(
+                hwnd, 35, ctypes.byref(colorref), ctypes.sizeof(colorref))
+        except Exception:
+            pass
+        # 非クライアント領域(タイトルバー)を強制再描画して即時反映させる
+        try:
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+_DARK_TB_PATCHED = False
+
+
+def _install_dark_titlebar_hook():
+    """tk.Toplevel 生成をフックし、全ダイアログのタイトルバーを自動でダーク化する。
+    一度だけ適用。Windows以外では何もしない。"""
+    global _DARK_TB_PATCHED
+    import sys
+    if _DARK_TB_PATCHED:
+        return
+    _DARK_TB_PATCHED = True
+    if sys.platform != "win32":
+        return
+    try:
+        _orig_init = tk.Toplevel.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            _orig_init(self, *args, **kwargs)
+            try:
+                # 生成直後はHWND未確定のことがあるので少し遅延して適用
+                self.after(10, lambda: _dark_titlebar(self))
+            except Exception:
+                pass
+
+        tk.Toplevel.__init__ = _patched_init
+    except Exception:
+        pass
+
+
 class NetCounterApp:
     """メインアプリケーション"""
 
@@ -6305,9 +7537,20 @@ class NetCounterApp:
         # ウィンドウ閉じる時
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        # タイトルバー(最小化/最大化の行)をダークテーマに合わせる
+        self._apply_dark_titlebar(self.root)
+        self.root.after(120, lambda: self._apply_dark_titlebar(self.root))
+
         # タスクトレイアイコン作成
         self._tray_icon = None
         self._create_tray_icon()
+
+        # 最小化ボタンでもタスクトレイへ格納（pystray 利用可能時のみ）
+        self._tray_minimize = True   # 最小化→トレイ格納を有効化
+        try:
+            self.root.bind("<Unmap>", self._on_minimize)
+        except Exception:
+            pass
 
         # アップデート確認（起動10秒後にバックグラウンドで実行）
         self.root.after(10000, self._check_update)
@@ -6325,22 +7568,162 @@ class NetCounterApp:
     # ============================================================
     # UI 構築
     # ============================================================
+    def _apply_dark_titlebar(self, window):
+        """ルート等のウィンドウにダークタイトルバーを適用（共通関数へ委譲）。"""
+        _dark_titlebar(window)
+
+    def _build_header_banner(self, parent):
+        """幾何学パターン(ヘックスメッシュ)入りヘッダーバナー。
+        Canvas描画に失敗した場合は従来の単純タイトルにフォールバックする。"""
+        import math
+        import tkinter.font as tkfont
+
+        H = 56
+
+        def _mix(a, b, t):
+            return "#%02x%02x%02x" % tuple(
+                int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+        def _hx(c):
+            return "#%02x%02x%02x" % c
+
+        BG_T  = (12, 28, 38)
+        BG_B  = (6, 12, 18)
+        MESH  = (18, 64, 78)
+        CY    = (0, 200, 224)
+        CY_HI = (60, 240, 255)
+        CY_DK = (0, 128, 159)
+        DIMc  = (110, 130, 140)
+        TXT   = (210, 238, 244)
+
+        try:
+            cv = tk.Canvas(parent, height=H, bg=BG_DARK,
+                           highlightthickness=0, bd=0)
+            cv.pack(fill="x", padx=8, pady=(8, 4))
+
+            f_title = tkfont.Font(family="Courier New", size=14, weight="bold")
+            f_ver   = tkfont.Font(family="Courier New", size=9)
+            self._header_last_w = -1
+
+            # アイコン(棒グラフ)アニメーションの状態・ジオメトリ
+            self._hdr_phase = 0.0
+            self._hdr_anim_on = getattr(self, "_hdr_anim_on", False)
+            badge_sz = H - 16
+            badge_x = 10
+            badge_y = (H - badge_sz) // 2
+            n_bars = 4
+            bpad = 8
+            inner_w = badge_sz - bpad * 2
+            bw = inner_w / (n_bars * 1.55)
+            gap = (inner_w - bw * n_bars) / (n_bars - 1)
+            base_y = badge_y + badge_sz - bpad
+            max_h = badge_sz - bpad * 2 - 2
+            title_x = badge_x + badge_sz + 12
+
+            def draw_bars():
+                if not cv.winfo_exists():
+                    return
+                cv.delete("hdrbars")
+                for i in range(n_bars):
+                    t = 0.5 + 0.5 * math.sin(self._hdr_phase + i * 0.95)
+                    h = max_h * (0.28 + 0.72 * t)
+                    bx = badge_x + bpad + i * (bw + gap)
+                    by = base_y - h
+                    cv.create_rectangle(bx, by, bx + bw, base_y,
+                                        fill=_mix(CY_DK, CY, t),
+                                        outline="", tags="hdrbars")
+                    cv.create_rectangle(bx, by, bx + bw, by + 2,
+                                        fill=_hx(CY_HI), outline="",
+                                        tags="hdrbars")
+
+            def tick():
+                if not cv.winfo_exists():
+                    self._hdr_anim_on = False
+                    return
+                self._hdr_phase += 0.30
+                draw_bars()
+                cv.after(90, tick)
+
+            def redraw(event=None):
+                w = cv.winfo_width()
+                if w <= 1 or w == self._header_last_w:
+                    return
+                self._header_last_w = w
+                cv.delete("all")
+
+                # 縦グラデ背景
+                for y in range(0, H, 2):
+                    cv.create_line(0, y, w, y, fill=_mix(BG_T, BG_B, y / H))
+
+                # ヘックスメッシュ（幾何学模様・薄め）
+                r = 15
+                dx = r * 1.5
+                dy = r * math.sqrt(3)
+                mesh_col = _mix(BG_B, MESH, 1.0)
+                col = 0
+                x = -r
+                while x < w + r:
+                    yoff = 0 if col % 2 == 0 else dy / 2
+                    yy = -r + yoff
+                    while yy < H + r:
+                        pts = []
+                        for k in range(6):
+                            ang = math.radians(60 * k)
+                            pts += [x + r * math.cos(ang),
+                                    yy + r * math.sin(ang)]
+                        cv.create_polygon(pts, outline=mesh_col,
+                                          fill="", width=1)
+                        yy += dy
+                    x += dx
+                    col += 1
+
+                # アイコンバッジ（小タイル）＋ベースライン
+                cv.create_rectangle(badge_x, badge_y,
+                                    badge_x + badge_sz, badge_y + badge_sz,
+                                    fill="#0a141c", outline=_hx(CY_DK),
+                                    width=1)
+                cv.create_line(badge_x + bpad - 1, base_y,
+                               badge_x + badge_sz - bpad + 1, base_y,
+                               fill=_hx(CY_DK), width=1)
+
+                # タイトル（NET:: 配色）
+                x0 = title_x
+                ty = H // 2
+                for s, c in [("NET", CY_DK), ("::", CY_HI),
+                             ("COUNTER COLLECTOR", TXT)]:
+                    cv.create_text(x0, ty, text=s, anchor="w",
+                                   font=f_title, fill=_hx(c))
+                    x0 += f_title.measure(s)
+                cv.create_text(x0 + 8, ty + 1, text=f"v{VERSION}",
+                               anchor="w", font=f_ver, fill=_hx(DIMc))
+
+                # アニメ棒グラフを即時描画（以降は tick が更新）
+                draw_bars()
+
+                # 下端アクセント線（シアン）
+                cv.create_line(0, H - 2, w, H - 2, fill=_hx(CY_DK), width=2)
+
+            cv.bind("<Configure>", redraw)
+            self._header_canvas = cv
+            # 棒グラフアニメーション開始（多重起動防止）
+            if not self._hdr_anim_on:
+                self._hdr_anim_on = True
+                cv.after(150, tick)
+        except Exception:
+            # フォールバック: 従来の単純タイトル
+            tf = tk.Frame(parent, bg=BG_DARK)
+            tf.pack(fill="x", padx=8, pady=(8, 4))
+            tk.Label(tf, text=f"🔍 {APP_TITLE}",
+                     font=("Courier New", 14, "bold"),
+                     fg=FG_CYAN, bg=BG_DARK).pack(side="left")
+            tk.Label(tf, text=f"v{VERSION}", font=FONT_SMALL,
+                     fg=FG_DIM, bg=BG_DARK).pack(side="left", padx=(8, 0))
+
     def _build_ui(self):
         """UI全体を構築"""
 
-        # --- タイトルバー ---
-        title_frame = tk.Frame(self.root, bg=BG_DARK)
-        title_frame.pack(fill="x", padx=8, pady=(8, 4))
-
-        tk.Label(
-            title_frame, text=f"🔍 {APP_TITLE}",
-            font=("Courier New", 14, "bold"), fg=FG_CYAN, bg=BG_DARK
-        ).pack(side="left")
-
-        tk.Label(
-            title_frame, text=f"v{VERSION}",
-            font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK
-        ).pack(side="left", padx=(8, 0))
+        # --- タイトルバー（幾何学パターン入りヘッダーバナー） ---
+        self._build_header_banner(self.root)
 
         # --- ツールバー（動的再構築方式: 狭くなったら2段、広ければ1段） ---
         self._toolbar_container = tk.Frame(self.root, bg=BG_PANEL, relief="flat", bd=1)
@@ -6360,8 +7743,9 @@ class NetCounterApp:
             ("smtp",    "⚙ メール設定",      self._edit_smtp,           None),
             ("sched",   "🕐 スケジュール",   self._edit_schedule,       FG_YELLOW),
             ("gen",     "⚡ 全般",           self._edit_general,        None),
+            ("backuplog", "💾 バックアップ・ログ", self._edit_backuplog, None),
+            ("kansei",  "📄 完成図書",        self._open_kansei_tosho,   FG_CYAN),
             ("report",  "📊 運用レポート",    self._generate_trend_report,     FG_CYAN),
-            ("folder",  "📁 フォルダを開く",   self._open_folder_menu,          None),
             ("diff",    "🔍 差分ビューア",      self._open_diff_viewer,           FG_YELLOW),
         ]
         self._toolbar_quit_def = ("quit", "✕ 終了", self._confirm_quit, FG_RED)
@@ -6399,13 +7783,15 @@ class NetCounterApp:
         self.root.after(10, self._rebuild_toolbar_if_needed)
 
         # --- メインエリア（PanedWindow） ---
+        # サッシュ(仕切り)は掴みやすいよう太め・可視・ハンドル付きにする
         self.paned = tk.PanedWindow(self.root, orient="horizontal",
-                               bg=BG_DARK, sashwidth=4, sashrelief="flat")
+                               bg="#2a3a4a", sashwidth=8, sashrelief="raised",
+                               showhandle=True, handlesize=8)
         self.paned.pack(fill="both", expand=True, padx=8, pady=4)
 
         # 左パネル: 機器リスト
         left = tk.Frame(self.paned, bg=BG_PANEL, relief="flat")
-        self.paned.add(left, width=340, minsize=280)
+        self.paned.add(left, width=380, minsize=280)
 
         tk.Label(left, text="📡 登録機器", font=FONT_HDR,
                  fg=FG_CYAN, bg=BG_PANEL).pack(anchor="w", padx=8, pady=(8, 4))
@@ -6786,11 +8172,13 @@ class NetCounterApp:
                 tag = "enabled" if dev.enabled else "disabled"
                 dev_label = f"  {dev.name} ({dev.host})"
 
-                if dev_iid not in existing_children:
+                if not self.tree.exists(dev_iid):
                     self.tree.insert(group_iid, dev_pos, iid=dev_iid,
                                       text=dev_label, values=(vendor_name, check),
                                       tags=(tag,))
                 else:
+                    # 既存行（別グループ配下の場合も含む）は move で再配置する。
+                    # iid はツリー全体で一意のため、別親への insert は不可。
                     self.tree.item(dev_iid, text=dev_label,
                                     values=(vendor_name, check), tags=(tag,))
                     self.tree.move(dev_iid, group_iid, dev_pos)
@@ -7002,7 +8390,7 @@ class NetCounterApp:
     # ============================================================
     # 機器CSV入出力
     # ============================================================
-    _CSV_HEADER = "name,host,port,protocol,username,password,enable_password,vendor,command,enabled,group"
+    _CSV_HEADER = "name,host,port,protocol,username,password,enable_password,vendor,command,enabled,group,location,purpose"
 
     def _export_devices_csv(self):
         """機器リストをCSVに出力"""
@@ -7025,7 +8413,9 @@ class NetCounterApp:
                        d.username, d.password, d.enable_password,
                        d.vendor, d.command,
                        "1" if d.enabled else "0",
-                       d.group or ""]
+                       d.group or "",
+                       getattr(d, "location", "") or "",
+                       getattr(d, "purpose",  "") or ""]
                 # 簡易CSVエスケープ
                 escaped = []
                 for field in row:
@@ -7064,7 +8454,8 @@ class NetCounterApp:
                 h = [c.strip().lower() for c in header]
                 col = {}
                 for key in ["name", "host", "port", "protocol", "username", "password",
-                            "enable_password", "vendor", "command", "enabled", "group"]:
+                            "enable_password", "vendor", "command", "enabled", "group",
+                            "location", "purpose"]:
                     if key in h:
                         col[key] = h.index(key)
 
@@ -7105,6 +8496,8 @@ class NetCounterApp:
                         command=g("command") or default_cmd,
                         enabled=g("enabled", "1") not in ("0", "false", "no", ""),
                         group=g("group"),
+                        location=g("location"),
+                        purpose=g("purpose"),
                     )
                     if dev.host:
                         new_devices.append(dev)
@@ -7219,8 +8612,26 @@ class NetCounterApp:
         self._log("=" * 60, "info")
         self._log("")
 
-        thread = threading.Thread(target=self._collect_thread, args=(enabled,), daemon=True)
+        thread = threading.Thread(target=self._collect_thread_guarded, args=(enabled,), daemon=True)
         thread.start()
+
+    def _collect_thread_guarded(self, devices: list[DeviceConfig]):
+        """_collect_thread を例外安全に実行する。
+
+        取得スレッドが例外や予期しない中断で完了処理(_collect_done)に到達
+        できなくても、必ず _collect_done を呼んでボタン/実行状態を復帰させる。
+        （これが無いと running=True・ボタン「中止中...」無効のまま固まり、
+          以後カウンター取得ができなくなる）
+        """
+        try:
+            self._collect_thread(devices)
+        except Exception as e:
+            try:
+                self._thread_log(f"  ✘ 取得スレッドで予期しない例外: {e}")
+            except Exception:
+                pass
+            # _collect_thread が末尾の完了呼び出しに到達できなかった場合の保険
+            self.root.after(0, lambda: self._collect_done(cancelled=True))
 
     def _collect_thread(self, devices: list[DeviceConfig]):
         """バックグラウンドで機器にアクセス（並列実行対応）"""
@@ -7232,6 +8643,8 @@ class NetCounterApp:
         log_m = getattr(self.general_cfg, 'log_retrieve_mode', 'off')
         tech_m = getattr(self.general_cfg, 'tech_retrieve_mode', 'off')
         info_m = getattr(self.general_cfg, 'info_retrieve_mode', 'off')
+        route_m = getattr(self.general_cfg, 'route_retrieve_mode', 'off')
+        fdb_m = getattr(self.general_cfg, 'fdb_retrieve_mode', 'off')
         retry_cnt = max(0, min(3, getattr(self.general_cfg, 'retry_count', 1)))
         retry_ivl = max(1, getattr(self.general_cfg, 'retry_interval', 5))
         # 入力順を保持しつつ並列実行
@@ -7248,6 +8661,7 @@ class NetCounterApp:
                     ping_check=ping_chk, ping_timeout=ping_to,
                     backup_mode=backup_m,
                     log_mode=log_m, tech_mode=tech_m, info_mode=info_m,
+                    route_mode=route_m, fdb_mode=fdb_m,
                     retry_count=retry_cnt, retry_interval=retry_ivl,
                     source="manual")
                 with self._results_lock:
@@ -7264,6 +8678,7 @@ class NetCounterApp:
                                  self._thread_log, global_src,
                                  ping_chk, ping_to, backup_m,
                                  log_m, tech_m, info_m,
+                                 route_m, fdb_m,
                                  retry_cnt, retry_ivl, "manual"): i
                     for i, dev in enumerate(devices)
                 }
@@ -7802,34 +9217,13 @@ class NetCounterApp:
                     self.root.after(0, lambda e=gen_err, d=r["device"]: self._log(
                         f"  PDF生成スキップ ({d}): {e}", "dim"))
 
-        # show log ZIPを添付（最新のログファイルを全機器分添付）
+        # show log ZIPを添付（今回取得したログのみ。取得しなかった機器は添付しない）
         log_files = []
-
-        # ① 今回取得分（self.results）
-        session_devices = set()
         for r in self.results:
             for key in ("syslog", "techlog", "infolog"):
                 info = r.get(key)
                 if info and info.get("saved") and info.get("file"):
                     log_files.append((r["device"], Path(info["file"])))
-                    session_devices.add(r["device"])
-
-        # ② 今回取得できなかった機器の最新ファイルをフォルダから補完
-        for dev in self.devices:
-            if not dev.enabled:
-                continue
-            if dev.name in session_devices:
-                continue  # 今回取得済みはスキップ
-            proto = getattr(dev, "protocol", "telnet") or "telnet"
-            group = getattr(dev, "group", "") or ""
-            for kind in ("log", "tech", "info"):
-                dev_dir = DeviceLogManager.device_folder(
-                    kind, dev.name, dev.host, proto, group)
-                if dev_dir.exists():
-                    files = sorted(dev_dir.glob("*.txt"), reverse=True)
-                    if files:
-                        log_files.append((dev.name, files[0]))
-                        break  # log → tech → info の順で最初に見つかったもの
 
         if log_files:
             import zipfile
@@ -7959,6 +9353,12 @@ class NetCounterApp:
             tech_mode = getattr(cfg, 'tech_retrieve_mode', 'off')
             tech_label = DeviceLogManager.MODE_LABELS.get(tech_mode, tech_mode)
             self._log(f"  詳細ログ (tech-support) 取得: {tech_label}", "dim")
+            route_mode = getattr(cfg, 'route_retrieve_mode', 'off')
+            route_label = DeviceLogManager.MODE_LABELS.get(route_mode, route_mode)
+            self._log(f"  ルートテーブル取得: {route_label}", "dim")
+            fdb_mode = getattr(cfg, 'fdb_retrieve_mode', 'off')
+            fdb_label = DeviceLogManager.MODE_LABELS.get(fdb_mode, fdb_mode)
+            self._log(f"  FDB/MACテーブル取得: {fdb_label}", "dim")
         except Exception as e:
             # 静かな失敗を可視化
             import traceback
@@ -8181,6 +9581,650 @@ class NetCounterApp:
         """差分ビューアを開く"""
         DiffViewerDialog(self.root)
 
+    def _open_kansei_tosho(self):
+        """完成図書生成ダイアログを開く"""
+        import sys as _sys
+        # _BASE_DIR はモジュール冒頭で定義済み（exe / py 両対応）
+        _BASE = _BASE_DIR
+        # sys.path に追加（まだ入っていなければ）
+        for _p in [str(_BASE), str(Path(__file__).resolve().parent)]:
+            if _p not in _sys.path:
+                _sys.path.insert(0, _p)
+
+        try:
+            from doc_parser import parse as doc_parse
+            from doc_parser import detect_vendor, quick_hostname, is_confident
+            from doc_generator.excel_gen import generate_excel
+            from doc_generator.pdf_gen   import generate_pdf
+            from doc_editor.editor_dialog import DocEditorDialog, apply_manual
+        except ImportError as e:
+            messagebox.showerror(
+                "モジュール不足",
+                f"完成図書モジュールが見つかりません。\n"
+                f"doc_parser / doc_generator / doc_editor フォルダを\n"
+                f"net_counter.py と同じ場所に配置してください。\n\n{e}",
+                parent=self.root)
+            return
+
+        # 機器未登録でもパターンB（ファイル投入）は使えるため、
+        # ここではブロックせず後段でモードを切り替える。
+        _no_devices = not self.devices
+
+        MANUAL_JSON_NAME = "doc_manual_data.json"
+        OUTPUT_DIR = _BASE / "kansei_tosho"
+
+        win = tk.Toplevel(self.root)
+        win.title("📄 完成図書 生成")
+        win.geometry("560x420")
+        win.configure(bg=BG_DARK)
+        win.transient(self.root)
+        win.resizable(True, True)
+
+        btn_opts = {"font": FONT_MONO, "relief": "flat", "bd": 0,
+                    "padx": 14, "pady": 6, "cursor": "hand2"}
+
+        tk.Label(win, text="📄 完成図書 生成",
+                 font=(FONT_MONO[0], 13, "bold"),
+                 fg=FG_CYAN, bg=BG_DARK).pack(pady=(16, 4))
+        tk.Label(win,
+                 text="取得済みのコンフィグ・ログから設定表・ポート収容表等を自動生成します。",
+                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK).pack(pady=(0, 12))
+
+        win.geometry("640x560")
+
+        # ── モード切替（A: 登録機器 / B: ファイル投入） ───────────
+        mode_var = tk.StringVar(value="A")
+        mode_bar = tk.Frame(win, bg=BG_DARK)
+        mode_bar.pack(fill="x", padx=20, pady=(0, 6))
+        _mode_btns: dict = {}
+
+        def _switch_mode(m):
+            mode_var.set(m)
+            frame_a.pack_forget()
+            frame_b.pack_forget()
+            (frame_a if m == "A" else frame_b).pack(
+                fill="both", expand=True, padx=20, pady=4)
+            for k, b in _mode_btns.items():
+                if k == m:
+                    b.config(bg=FG_CYAN, fg=BG_DARK)
+                else:
+                    b.config(bg=BG_INPUT, fg=FG_DIM)
+
+        for _m, _txt in (("A", "📡 登録機器から"), ("B", "📁 ファイル投入")):
+            b = tk.Button(mode_bar, text=_txt, font=FONT_SMALL,
+                          relief="flat", bd=0, padx=14, pady=5,
+                          cursor="hand2",
+                          command=lambda mm=_m: _switch_mode(mm))
+            b.pack(side="left", padx=(0, 6))
+            _mode_btns[_m] = b
+
+        # ── 本体（モードで切替） ───────────────────────────────────
+        body = tk.Frame(win, bg=BG_DARK)
+        body.pack(fill="both", expand=True)
+
+        # ===== モードA: 登録機器リスト =====
+        frame_a = tk.Frame(body, bg=BG_DARK)
+        tk.Label(frame_a, text="対象機器:", font=FONT_MONO, fg=FG_TEXT,
+                 bg=BG_DARK).pack(anchor="w")
+        list_frame = tk.Frame(frame_a, bg=BG_DARK)
+        list_frame.pack(fill="both", expand=True, pady=4)
+        vsb = ttk.Scrollbar(list_frame)
+        vsb.pack(side="right", fill="y")
+        lb = tk.Listbox(list_frame, selectmode="extended",
+                        font=FONT_SMALL, bg=BG_INPUT, fg=FG_TEXT,
+                        selectbackground=FG_CYAN, selectforeground=BG_DARK,
+                        relief="flat", bd=0, yscrollcommand=vsb.set)
+        lb.pack(fill="both", expand=True)
+        vsb.config(command=lb.yview)
+        for dev in self.devices:
+            lb.insert("end", f"{dev.name}  ({dev.host})  [{dev.vendor}]")
+        lb.select_set(0, "end")
+
+        # ===== モードB: ファイル投入 =====
+        frame_b = tk.Frame(body, bg=BG_DARK)
+        _VENDOR_ITEMS = [(k, v.get("name", k)) for k, v in VENDORS.items()]
+        _VNAME_BY_KEY = {k: n for k, n in _VENDOR_ITEMS}
+        _VKEY_BY_NAME = {n: k for k, n in _VENDOR_ITEMS}
+        _VNAME_LIST   = [n for _, n in _VENDOR_ITEMS]
+        file_rows: list = []   # [{path, name_var, vendor_var, frame}]
+
+        def _read_text_robust(p: Path) -> str:
+            raw = p.read_bytes()
+            for bom, enc in [(b'\xef\xbb\xbf', 'utf-8-sig'),
+                             (b'\xff\xfe', 'utf-16-le'),
+                             (b'\xfe\xff', 'utf-16-be')]:
+                if raw.startswith(bom):
+                    return raw.decode(enc, errors="replace")
+            try:
+                import chardet
+                det = chardet.detect(raw)
+                if det.get("confidence", 0) > 0.7 and det.get("encoding"):
+                    return raw.decode(det["encoding"], errors="replace")
+            except Exception:
+                pass
+            for enc in ("utf-8", "cp932", "euc-jp", "latin-1"):
+                try:
+                    return raw.decode(enc)
+                except (UnicodeDecodeError, LookupError):
+                    continue
+            return raw.decode("utf-8", errors="replace")
+
+        tk.Label(frame_b,
+                 text="コンフィグファイルをドラッグ＆ドロップ、または下のボタンで選択。",
+                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK).pack(anchor="w")
+
+        drop_zone = tk.Label(
+            frame_b,
+            text="⬇  ここにファイルをドロップ  ⬇",
+            font=FONT_MONO, fg=FG_CYAN, bg=BG_INPUT,
+            relief="flat", bd=0, height=2)
+        drop_zone.pack(fill="x", pady=(4, 6))
+
+        rows_wrap = _ScrollableFrame(frame_b)
+        rows_wrap.pack(fill="both", expand=True)
+        rows_host = rows_wrap.inner
+        _empty_lbl = tk.Label(rows_host, text="（ファイル未投入）",
+                              font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK)
+        _empty_lbl.pack(pady=10)
+
+        def _refresh_empty():
+            if file_rows:
+                _empty_lbl.pack_forget()
+            else:
+                _empty_lbl.pack(pady=10)
+
+        def _remove_row(entry):
+            try:
+                entry["frame"].destroy()
+            except Exception:
+                pass
+            if entry in file_rows:
+                file_rows.remove(entry)
+            _refresh_empty()
+            _log(f"投入ファイル: {len(file_rows)}件")
+
+        def _add_file(path: Path):
+            if not path.exists() or not path.is_file():
+                return
+            if any(r["path"] == path for r in file_rows):
+                return   # 重複投入はスキップ
+            try:
+                text = _read_text_robust(path)
+            except Exception as e:
+                _log(f"⚠ {path.name}: 読込失敗 {e}")
+                return
+
+            vkey, score, _ = detect_vendor(text)
+            host = quick_hostname(text, vkey) or path.stem
+            vname = _VNAME_BY_KEY.get(vkey, _VNAME_LIST[0])
+
+            row = tk.Frame(rows_host, bg=BG_PANEL)
+            row.pack(fill="x", pady=1)
+            entry = {"path": path, "frame": row}
+
+            # 1行目: ファイル名 + 削除
+            top = tk.Frame(row, bg=BG_PANEL)
+            top.pack(fill="x", padx=6, pady=(4, 0))
+            conf_mark = "" if is_confident(score) else "  ⚠要確認"
+            tk.Label(top, text=f"📄 {path.name}{conf_mark}",
+                     font=FONT_SMALL,
+                     fg=(FG_TEXT if is_confident(score) else FG_YELLOW),
+                     bg=BG_PANEL, anchor="w").pack(side="left")
+            tk.Button(top, text="✕", font=FONT_SMALL, relief="flat", bd=0,
+                      bg=BG_PANEL, fg=FG_RED, cursor="hand2",
+                      command=lambda e=entry: _remove_row(e)
+                      ).pack(side="right")
+
+            # 2行目: ベンダー + 表示名
+            bot = tk.Frame(row, bg=BG_PANEL)
+            bot.pack(fill="x", padx=6, pady=(0, 4))
+            tk.Label(bot, text="ベンダー", font=FONT_SMALL,
+                     fg=FG_DIM, bg=BG_PANEL).pack(side="left")
+            vendor_var = tk.StringVar(value=vname)
+            cb = ttk.Combobox(bot, textvariable=vendor_var,
+                              values=_VNAME_LIST, state="readonly",
+                              width=18, font=FONT_SMALL)
+            cb.pack(side="left", padx=(4, 10))
+            tk.Label(bot, text="表示名", font=FONT_SMALL,
+                     fg=FG_DIM, bg=BG_PANEL).pack(side="left")
+            name_var = tk.StringVar(value=host)
+            tk.Entry(bot, textvariable=name_var, font=FONT_SMALL,
+                     bg=BG_INPUT, fg=FG_TEXT, relief="flat", width=18
+                     ).pack(side="left", padx=4)
+
+            entry["name_var"] = name_var
+            entry["vendor_var"] = vendor_var
+            file_rows.append(entry)
+            _refresh_empty()
+            _log(f"投入: {path.name} → 推定 [{vkey or '不明'}] (score {score})")
+
+        def _add_files_from_dialog():
+            paths = filedialog.askopenfilenames(
+                parent=win, title="コンフィグファイルを選択",
+                filetypes=[("コンフィグ/テキスト",
+                            "*.txt *.cfg *.conf *.config *.xml *.log"),
+                           ("すべてのファイル", "*.*")])
+            for p in paths:
+                _add_file(Path(p))
+
+        def _clear_files():
+            for r in list(file_rows):
+                _remove_row(r)
+
+        def _on_drop(e):
+            try:
+                items = win.tk.splitlist(e.data)
+            except Exception:
+                items = [e.data.strip().strip("{}")]
+            for it in items:
+                _add_file(Path(str(it).strip().strip("{}")))
+
+        # DnD 登録（tkinterdnd2 利用可能時のみ）
+        try:
+            from tkinterdnd2 import DND_FILES
+            for w in (drop_zone, rows_wrap.canvas):
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", _on_drop)
+        except Exception:
+            drop_zone.config(
+                text="（D&D不可: tkinterdnd2 未導入 → 下のボタンで選択）",
+                fg=FG_DIM)
+
+        fb_btns = tk.Frame(frame_b, bg=BG_DARK)
+        fb_btns.pack(fill="x", pady=(6, 0))
+        tk.Button(fb_btns, text="📂 ファイル選択...", font=FONT_SMALL,
+                  relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+                  bg=BG_INPUT, fg=FG_CYAN, command=_add_files_from_dialog
+                  ).pack(side="left")
+        tk.Button(fb_btns, text="全クリア", font=FONT_SMALL,
+                  relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+                  bg=BG_INPUT, fg=FG_DIM, command=_clear_files
+                  ).pack(side="left", padx=6)
+
+        # プロジェクト名
+        pj_frame = tk.Frame(win, bg=BG_DARK)
+        pj_frame.pack(fill="x", padx=20, pady=6)
+        tk.Label(pj_frame, text="プロジェクト名:", font=FONT_MONO,
+                 fg=FG_TEXT, bg=BG_DARK).pack(side="left")
+        pj_var = tk.StringVar(value="")
+        tk.Entry(pj_frame, textvariable=pj_var, font=FONT_SMALL,
+                 bg=BG_INPUT, fg=FG_TEXT, relief="flat", width=28
+                 ).pack(side="left", padx=8)
+
+        log_var = tk.StringVar(value="")
+        tk.Label(win, textvariable=log_var, font=FONT_SMALL,
+                 fg=FG_DIM, bg=BG_DARK, anchor="w").pack(fill="x", padx=20)
+
+        def _log(msg):
+            log_var.set(msg)
+            win.update_idletasks()
+
+        def _collect_docs_devices():
+            sel = lb.curselection()
+            if not sel:
+                messagebox.showinfo("完成図書", "機器を選択してください。",
+                                    parent=win)
+                return None
+            # 同一ホストの機器は1台に統合
+            seen_hosts: dict = {}
+            for idx in sel:
+                dev = self.devices[idx]
+                if dev.host not in seen_hosts:
+                    seen_hosts[dev.host] = idx
+            deduped_sel = list(seen_hosts.values())
+            if len(deduped_sel) < len(sel):
+                _log(f"ℹ 同一ホストの重複 {len(sel)-len(deduped_sel)}台をスキップ（統合）")
+
+            docs = []
+            for idx in deduped_sel:
+                dev = self.devices[idx]
+                _log(f"パース中: {dev.name} ...")
+
+                # 最新コンフィグ取得（.txt → .bin の順でフォールバック）
+                config_text = ""
+                cfg_folder = ConfigBackupManager.device_folder(
+                    dev.name, dev.host, dev.protocol, dev.group)
+                _log(f"  [{dev.name}] 📂 {cfg_folder}")
+                cfg_files = sorted(cfg_folder.glob("*.txt"), reverse=True)
+                _log(f"  [{dev.name}] .txt:{len(cfg_files)}件")
+                if cfg_files:
+                    try:
+                        config_text = cfg_files[0].read_text(
+                            encoding="utf-8", errors="replace")
+                        _log(f"  [{dev.name}] config {len(config_text)}文字")
+                    except Exception as e:
+                        _log(f"  [{dev.name}] 読込エラー: {e}")
+                if not config_text:
+                    bin_files = sorted(cfg_folder.glob("*.bin"), reverse=True)
+                    if bin_files:
+                        try:
+                            raw = bin_files[0].read_bytes()
+                            raw_text = ConfigBackupManager._decode_robust(raw)
+                            config_text = ConfigBackupManager._clean_config_output(
+                                raw_text, "show running-config")
+                            _log(f"  [{dev.name}] .bin から {len(config_text)}文字")
+                        except Exception:
+                            pass
+
+                # 最新 info ログ取得
+                info_text = ""
+                try:
+                    info_folder = DeviceLogManager.device_folder(
+                        "info", dev.name, dev.host, dev.protocol, dev.group)
+                    info_files = sorted(info_folder.glob("*.txt"), reverse=True)
+                    if info_files:
+                        info_text = info_files[0].read_text(
+                            encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+
+                if not config_text and not info_text:
+                    # コンフィグ未取得でも機器登録情報だけでDocumentを作成
+                    _log(f"  [{dev.name}] ℹ コンフィグ未取得 → 機器情報のみで作成")
+                    from doc_generator.models import DeviceDocument
+                    vendor_display = VENDORS.get(dev.vendor, {}).get("name", dev.vendor)
+                    doc = DeviceDocument(
+                        hostname=dev.name,
+                        vendor=dev.vendor,
+                        vendor_name=vendor_display,
+                        location=getattr(dev, "location", ""),
+                        purpose=getattr(dev, "purpose", ""),
+                    )
+                    apply_manual([doc], _BASE / MANUAL_JSON_NAME)
+                    docs.append(doc)
+                    continue
+
+                # HTMLログインページが返ってきた場合は検出してスキップ
+                if config_text and re.search(
+                        r'<html|<!DOCTYPE|<head>|Content-Type.*text/html',
+                        config_text[:2000], re.IGNORECASE):
+                    _log(f"⚠ {dev.name}: コンフィグがHTMLです（ログインページ？）スキップ")
+                    continue
+
+                doc = doc_parse(dev.vendor, config_text, info_text, dev.name)
+                for err in doc.parse_errors:
+                    _log(f"⚠ {dev.name}: {err}")
+
+                # DeviceConfig の設置場所・用途を優先して反映
+                if getattr(dev, "location", ""):
+                    doc.location = dev.location
+                if getattr(dev, "purpose", ""):
+                    doc.purpose = dev.purpose
+
+                # 手動補完データ適用（DeviceConfig 未設定の項目のみ上書き）
+                apply_manual([doc], _BASE / MANUAL_JSON_NAME)
+                docs.append(doc)
+
+            return docs or None
+
+        def _collect_docs_from_files():
+            if not file_rows:
+                messagebox.showinfo("完成図書",
+                                    "ファイルを投入してください。", parent=win)
+                return None
+            docs = []
+            for r in file_rows:
+                path = r["path"]
+                vkey = _VKEY_BY_NAME.get(r["vendor_var"].get(), "")
+                name = r["name_var"].get().strip() or path.stem
+                _log(f"パース中: {path.name} [{vkey}] ...")
+                try:
+                    config_text = _read_text_robust(path)
+                except Exception as e:
+                    _log(f"⚠ {path.name}: 読込失敗 {e}")
+                    continue
+
+                # HTMLログインページ混入の保険
+                if re.search(r'<html|<!DOCTYPE|Content-Type.*text/html',
+                             config_text[:2000], re.IGNORECASE) \
+                        and vkey != "paloalto":
+                    _log(f"⚠ {path.name}: HTMLのためスキップ")
+                    continue
+
+                doc = doc_parse(vkey, config_text, "", name)
+                for err in doc.parse_errors:
+                    _log(f"⚠ {path.name}: {err}")
+                doc.config_file = path.name
+                # 手動補完データ適用（表示名キーで紐付け）
+                apply_manual([doc], _BASE / MANUAL_JSON_NAME)
+                docs.append(doc)
+            return docs or None
+
+        def _collect_docs():
+            if mode_var.get() == "B":
+                return _collect_docs_from_files()
+            return _collect_docs_devices()
+
+        def _open_editor():
+            docs = _collect_docs()
+            if not docs:
+                return
+            DocEditorDialog(win, docs, _BASE / MANUAL_JSON_NAME,
+                            callback=lambda _: _log("✔ 手動補完データを保存しました"))
+
+        def _generate():
+            docs = _collect_docs()
+            if not docs:
+                return
+            OUTPUT_DIR.mkdir(exist_ok=True)
+            pj = pj_var.get().strip() or "完成図書"
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_name = f"{pj}_{ts}"
+            base_path = OUTPUT_DIR / f"{base_name}.xlsx"  # generate_excel が stem を使う
+            pdf_path  = OUTPUT_DIR / f"{base_name}.pdf"
+            try:
+                _log("Excel生成中...")
+                summary_path, config_path, port_path = generate_excel(
+                    docs, base_path, project_name=pj)
+                _log("PDF生成中...")
+                generate_pdf(docs, pdf_path, project_name=pj)
+                _log(f"✔ 生成完了 → {OUTPUT_DIR}")
+                msg = (f"完成図書を生成しました。\n\n"
+                       f"📊 {summary_path.name}\n"
+                       f"📋 {config_path.name}\n"
+                       f"🔌 {port_path.name}\n"
+                       f"📄 {pdf_path.name}\n\n"
+                       f"フォルダを開きますか？")
+                if messagebox.askyesno("生成完了", msg, parent=win):
+                    _open_folder(OUTPUT_DIR)
+            except Exception as e:
+                _log(f"✘ エラー: {e}")
+                messagebox.showerror("生成エラー", str(e), parent=win)
+
+        btn_frame = tk.Frame(win, bg=BG_DARK)
+        btn_frame.pack(fill="x", padx=20, pady=(4, 16))
+        tk.Button(btn_frame, text="✏ 手動補完エディタ", command=_open_editor,
+                  bg=BG_INPUT, fg=FG_DIM, **btn_opts).pack(side="left", padx=(0, 8))
+        tk.Button(btn_frame, text="📄 生成", command=_generate,
+                  bg="#1a3a2a", fg=FG_GREEN, **btn_opts).pack(side="left")
+        tk.Button(btn_frame, text="閉じる", command=win.destroy,
+                  bg=BG_INPUT, fg=FG_DIM, **btn_opts).pack(side="right")
+
+        # 初期モード（機器未登録なら自動でファイル投入モード）
+        _switch_mode("B" if _no_devices else "A")
+
+    def _edit_backuplog(self):
+        """バックアップ・ログ設定ダイアログ"""
+        cfg = self.general_cfg
+        win = tk.Toplevel(self.root)
+        win.title("💾 バックアップ・ログ設定")
+        win.configure(bg=BG_DARK)
+        win.transient(self.root)
+        win.grab_set()
+        win.resizable(False, False)
+
+        pad = {"padx": 18, "pady": 8}
+        frame = tk.Frame(win, bg=BG_DARK, padx=18, pady=14)
+        frame.pack(fill="both", expand=True)
+
+        MODES = ConfigBackupManager.MODES  # ("off","always","daily","weekly")
+        MODE_LABELS = ConfigBackupManager.MODE_LABELS
+
+        btn_opts = {"font": FONT_SMALL, "relief": "flat", "bd": 0,
+                    "padx": 8, "pady": 3, "cursor": "hand2",
+                    "bg": BG_INPUT, "fg": FG_DIM,
+                    "activebackground": "#2a2a2a"}
+
+        rows = [
+            ("config バックアップ",   "config_backup_mode",   CONFIGS_DIR,          ConfigBackupManager.MODES, ConfigBackupManager.MODE_LABELS),
+            ("システムログ取得",       "log_retrieve_mode",    LOGS_DIR / "log",     DeviceLogManager.MODES,    DeviceLogManager.MODE_LABELS),
+            ("ルートテーブル取得",     "route_retrieve_mode",  LOGS_DIR / "route",   DeviceLogManager.MODES,    DeviceLogManager.MODE_LABELS),
+            ("FDB/MACテーブル取得",   "fdb_retrieve_mode",    LOGS_DIR / "fdb",     DeviceLogManager.MODES,    DeviceLogManager.MODE_LABELS),
+            ("診断情報取得",           "info_retrieve_mode",   LOGS_DIR / "info",    DeviceLogManager.MODES,    DeviceLogManager.MODE_LABELS),
+            ("詳細ログ取得",           "tech_retrieve_mode",   LOGS_DIR / "tech",    DeviceLogManager.MODES,    DeviceLogManager.MODE_LABELS),
+        ]
+
+        vars_ = {}
+        for i, (label, attr, folder, modes, labels) in enumerate(rows):
+            # セパレーター（最初以外）
+            if i > 0:
+                tk.Frame(frame, bg=BG_PANEL, height=1).grid(
+                    row=i*2-1, column=0, columnspan=3, sticky="ew",
+                    padx=0, pady=4)
+
+            r = i * 2
+            tk.Label(frame, text=label + ":", font=FONT_MONO,
+                     fg=FG_TEXT, bg=BG_DARK, anchor="e", width=22
+            ).grid(row=r, column=0, sticky="e", padx=(0, 10), pady=6)
+
+            var = tk.StringVar(value=getattr(cfg, attr, "off"))
+            vars_[attr] = var
+
+            cb = ttk.Combobox(frame, textvariable=var, state="readonly",
+                               values=[labels[m] for m in modes],
+                               width=10, font=FONT_SMALL)
+            # 表示は label だが値は mode key — StringVar に key を入れるため変換
+            # Combobox の値は label 文字列にして、保存時に逆引き
+            label_to_key = {v: k for k, v in labels.items()}
+            cur_key = getattr(cfg, attr, "off")
+            var.set(labels.get(cur_key, labels["off"]))
+            cb.grid(row=r, column=1, sticky="w", padx=(0, 10), pady=6)
+            cb._label_to_key = label_to_key  # 保存時に使う
+
+            tk.Button(frame, text="📂 フォルダを開く",
+                      command=lambda f=folder: _open_folder(f),
+                      **btn_opts
+            ).grid(row=r, column=2, sticky="w", pady=6)
+
+        # ボタン行
+        tk.Frame(frame, bg=BG_PANEL, height=1).grid(
+            row=len(rows)*2, column=0, columnspan=3, sticky="ew", pady=(10, 6))
+
+        def _save_backuplog():
+            # Combobox の表示ラベル → mode key に変換して保存
+            updates = {}
+            for i, (_, attr, _, modes, labels) in enumerate(rows):
+                r = i * 2
+                cb_widget = frame.grid_slaves(row=r, column=1)[0]
+                label_str = vars_[attr].get()
+                key = cb_widget._label_to_key.get(label_str, "off")
+                updates[attr] = key
+
+            import dataclasses
+            new_cfg = dataclasses.replace(self.general_cfg, **updates)
+            self._on_general_save(new_cfg)
+            win.destroy()
+
+        btn_frame = tk.Frame(frame, bg=BG_DARK)
+        btn_frame.grid(row=len(rows)*2+1, column=0, columnspan=3,
+                       sticky="ew", pady=(4, 0))
+
+        # 左: 取得履歴リセット
+        tk.Button(btn_frame, text="🗑 取得履歴リセット",
+                  command=lambda: self._reset_devlog_history(win),
+                  font=FONT_MONO, relief="flat", bd=0, padx=14, pady=6,
+                  cursor="hand2", bg=BG_INPUT, fg="#e08a8a",
+                  activebackground="#3a2222"
+        ).pack(side="left")
+
+        tk.Button(btn_frame, text="キャンセル", command=win.destroy,
+                  font=FONT_MONO, relief="flat", bd=0, padx=14, pady=6,
+                  cursor="hand2", bg=BG_INPUT, fg=FG_DIM,
+                  activebackground="#2a2a2a"
+        ).pack(side="right", padx=(6, 0))
+
+        tk.Button(btn_frame, text="💾 保存", command=_save_backuplog,
+                  font=FONT_MONO, relief="flat", bd=0, padx=14, pady=6,
+                  cursor="hand2", bg=BG_INPUT, fg=FG_GREEN,
+                  activebackground="#1a3a2a"
+        ).pack(side="right")
+
+        win.update_idletasks()
+        w = win.winfo_reqwidth() + 20
+        h = win.winfo_reqheight() + 10
+        x = max(0, (win.winfo_screenwidth()  - w) // 2)
+        y = max(0, (win.winfo_screenheight() - h) // 2 - 30)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _reset_devlog_history(self, parent=None):
+        """ログ取得履歴(devlog_state.json)を削除し、次回取得で全機器を対象に戻す。
+        任意で device_logs フォルダ内のログ本体も削除する。
+        設定(config.json)・パスワード鍵(secret.key)には触れない。"""
+        par = parent or self.root
+        if not messagebox.askyesno(
+                "取得履歴リセット",
+                "ログ取得履歴をリセットします。\n"
+                "次回の取得で全機器が取得対象になります。\n\n"
+                "（設定・パスワードは消えません）\n\n"
+                "よろしいですか？",
+                parent=par):
+            return
+
+        also_logs = messagebox.askyesno(
+            "ログ本体も削除しますか？",
+            "ログ本体（device_logs フォルダ）も削除しますか？\n\n"
+            "「はい」… 過去ログも全削除（前回比較ができなくなります）\n"
+            "「いいえ」… 履歴のみリセット（過去ログは残す）",
+            parent=par)
+
+        removed, errors = [], []
+
+        # 1) 取得履歴 devlog_state.json
+        try:
+            sf = DeviceLogManager.STATE_FILE
+            if sf.exists():
+                sf.unlink()
+                removed.append("取得履歴 (devlog_state.json)")
+            else:
+                removed.append("取得履歴 (既に無し)")
+        except Exception as e:
+            errors.append(f"履歴削除失敗: {e}")
+
+        # 2) ログ本体 device_logs（任意）
+        if also_logs:
+            try:
+                import shutil
+                if LOGS_DIR.exists():
+                    shutil.rmtree(LOGS_DIR)
+                    removed.append("ログ本体 (device_logs)")
+                else:
+                    removed.append("ログ本体 (既に無し)")
+            except Exception as e:
+                errors.append(f"ログ削除失敗: {e}")
+
+        # 結果表示 + 結果ログ
+        lines = []
+        if removed:
+            lines.append("削除しました:")
+            lines += [f"  ・{r}" for r in removed]
+        if errors:
+            if lines:
+                lines.append("")
+            lines.append("エラー:")
+            lines += [f"  ・{e}" for e in errors]
+        msg = "\n".join(lines) if lines else "対象がありませんでした。"
+
+        try:
+            self._log(f"🗑 取得履歴リセット: {', '.join(removed) or 'なし'}",
+                      "warn" if not errors else "err")
+        except Exception:
+            pass
+
+        if errors:
+            messagebox.showerror("取得履歴リセット", msg, parent=par)
+        else:
+            messagebox.showinfo("取得履歴リセット", msg, parent=par)
+
     def _open_folder_menu(self):
         """「フォルダを開く」ボタンのドロップダウンメニュー"""
         import subprocess, sys as _sys
@@ -8202,10 +10246,27 @@ class NetCounterApp:
                        activebackground=FG_CYAN, activeforeground=BG_DARK,
                        font=FONT_MONO, bd=0, relief="flat")
         menu.add_command(
-            label="📂 configsフォルダ（running-configバックアップ）",
+            label="📂 configs（running-configバックアップ）",
             command=lambda: open_folder(CONFIGS_DIR))
+        menu.add_separator()
         menu.add_command(
-            label="📂 device_logsフォルダ（show log等）",
+            label="📂 log（システムログ）",
+            command=lambda: open_folder(LOGS_DIR / "log"))
+        menu.add_command(
+            label="📂 route（ルートテーブル）",
+            command=lambda: open_folder(LOGS_DIR / "route"))
+        menu.add_command(
+            label="📂 fdb（FDB/MACテーブル）",
+            command=lambda: open_folder(LOGS_DIR / "fdb"))
+        menu.add_command(
+            label="📂 info（診断情報）",
+            command=lambda: open_folder(LOGS_DIR / "info"))
+        menu.add_command(
+            label="📂 tech（詳細ログ）",
+            command=lambda: open_folder(LOGS_DIR / "tech"))
+        menu.add_separator()
+        menu.add_command(
+            label="📂 device_logs（全ログ親フォルダ）",
             command=lambda: open_folder(LOGS_DIR))
 
         # ボタンの位置にメニューを表示
@@ -8551,76 +10612,90 @@ class NetCounterApp:
         self._sched_job = self.root.after(30000, self._check_schedule)  # 30秒毎
 
     def _check_periodic(self, cfg, now, key):
-        """定期実行モード (N日/週/月ごと) の判定＆実行"""
-        # 時刻チェック
-        if now.hour != cfg.period_hour or now.minute != cfg.period_minute:
-            return
-        # 同一分の二重実行ガード
-        if key == self._last_fired:
-            return
+        """定期実行モード (N日/週/月ごと) の判定＆実行。
 
-        # 基準日の解釈
+        予定日時を過ぎていて当該周期が未実行なら、多少遅れても・別日でも
+        キャッチアップ発火する。アプリ未起動やPC停止で予定の「分」を逃しても、
+        次に起動した最初のタイミングで取りこぼし分を実行する(次周期まで待たない)。
+        """
+        # 基準日の解釈（未設定なら今日）
         try:
             base = datetime.strptime(cfg.period_base_date, "%Y-%m-%d").date()
         except (ValueError, TypeError):
-            # 未設定なら今日を基準日として扱う(= 初回は今日に実行)
             base = now.date()
 
         today = now.date()
-
-        # 基準日より前なら何もしない
         if today < base:
             return
 
         unit = cfg.period_unit or "days"
         value = max(int(cfg.period_value or 1), 1)
 
-        should_fire = False
-        if unit == "days":
-            delta_days = (today - base).days
-            if delta_days % value == 0:
-                should_fire = True
-        elif unit == "weeks":
-            delta_days = (today - base).days
-            wk = value * 7
-            if delta_days % wk == 0:
-                should_fire = True
+        # 今日以前で「直近の予定実行日」(last_due) を求める
+        if unit in ("days", "weeks"):
+            step = value * (7 if unit == "weeks" else 1)
+            delta = (today - base).days
+            last_due = base + timedelta(days=(delta // step) * step)
         elif unit == "months":
-            # Nヶ月ごと: 基準日の日付と一致する月に実行
-            # 月末超過は月末に調整 (例: 基準31日 × 小の月 → 末日に実行)
+            # Nヶ月ごと: 基準日の日付に実行（月末超過は末日に調整）
             import calendar as _cal
-            months_diff = (today.year - base.year) * 12 + (today.month - base.month)
-            if months_diff >= 0 and months_diff % value == 0:
-                last_day = _cal.monthrange(today.year, today.month)[1]
-                target_day = min(base.day, last_day)
-                if today.day == target_day:
-                    should_fire = True
 
-        if not should_fire:
+            def _month_date(c):
+                ty = base.year + (base.month - 1 + c) // 12
+                tm = (base.month - 1 + c) % 12 + 1
+                td = min(base.day, _cal.monthrange(ty, tm)[1])
+                return datetime(ty, tm, td).date()
+
+            months_diff = (today.year - base.year) * 12 + (today.month - base.month)
+            cyc = (months_diff // value) * value
+            last_due = _month_date(cyc)
+            if last_due > today:          # 当月の予定日がまだ来ていない→ひと周期戻す
+                last_due = _month_date(cyc - value)
+        else:
             return
 
-        # 同日二重実行ガード (アプリ再起動等で分guardが効かないケース)
-        today_iso = today.isoformat()
-        if cfg.period_last_fired == today_iso:
+        if last_due < base:
+            return
+
+        # この周期分を既に実行済みなら何もしない
+        try:
+            last_fired = datetime.strptime(cfg.period_last_fired, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            last_fired = None
+        if last_fired is not None and last_fired >= last_due:
+            return
+
+        # 予定時刻に達しているか
+        #  - 予定日当日: period_hour:period_minute 以降になったら発火
+        #  - 予定日を過ぎている(取りこぼし): 即発火（キャッチアップ）
+        sched_dt = datetime(last_due.year, last_due.month, last_due.day,
+                            cfg.period_hour, cfg.period_minute)
+        if now < sched_dt:
+            return
+
+        # 同一分の二重実行ガード
+        if key == self._last_fired:
             return
 
         # 実行
         self._last_fired = key
-        cfg.period_last_fired = today_iso
+        cfg.period_last_fired = today.isoformat()
         self._save_config()
 
-        # ステータスバーの「次回」表示を即更新（period_last_fired 更新を反映）
+        # ステータスバーの「次回」表示を即更新
         try:
             self._update_sched_label()
         except Exception:
             pass
 
         unit_label = {"days": "日", "weeks": "週", "months": "ヶ月"}.get(unit, "日")
+        catchup = "（キャッチアップ）" if last_due < today else ""
         self._log("")
         self._log("=" * 60, "warn")
         self._log(f"  🕐 定期実行 ({value}{unit_label}ごと) "
-                  f"{cfg.period_hour:02d}:{cfg.period_minute:02d}", "warn")
-        self._log(f"  {now.strftime('%Y-%m-%d %H:%M:%S')}", "dim")
+                  f"{cfg.period_hour:02d}:{cfg.period_minute:02d}{catchup}", "warn")
+        self._log(f"  予定日: {last_due.isoformat()} / "
+                  f"{now.strftime('%Y-%m-%d %H:%M:%S')}", "dim")
         self._log("=" * 60, "warn")
         self._auto_collect_and_mail()
 
@@ -8702,6 +10777,8 @@ class NetCounterApp:
             log_m = getattr(self.general_cfg, 'log_retrieve_mode', 'off')
             tech_m = getattr(self.general_cfg, 'tech_retrieve_mode', 'off')
             info_m = getattr(self.general_cfg, 'info_retrieve_mode', 'off')
+            route_m = getattr(self.general_cfg, 'route_retrieve_mode', 'off')
+            fdb_m = getattr(self.general_cfg, 'fdb_retrieve_mode', 'off')
             retry_cnt = max(0, min(3, getattr(self.general_cfg, 'retry_count', 1)))
             retry_ivl = max(1, getattr(self.general_cfg, 'retry_interval', 5))
             if workers <= 1 or len(enabled) <= 1:
@@ -8712,6 +10789,7 @@ class NetCounterApp:
                         ping_check=ping_chk, ping_timeout=ping_to,
                         backup_mode=backup_m,
                         log_mode=log_m, tech_mode=tech_m, info_mode=info_m,
+                        route_mode=route_m, fdb_mode=fdb_m,
                         retry_count=retry_cnt, retry_interval=retry_ivl,
                         source="auto")
                     with self._results_lock:
@@ -8725,6 +10803,7 @@ class NetCounterApp:
                                      self._thread_log, global_src,
                                      ping_chk, ping_to, backup_m,
                                      log_m, tech_m, info_m,
+                                     route_m, fdb_m,
                                      retry_cnt, retry_ivl, "auto"): i
                         for i, dev in enumerate(enabled)
                     }
@@ -8748,7 +10827,19 @@ class NetCounterApp:
                     self.results.extend([r for r in results_by_index if r is not None])
             self.root.after(0, self._auto_send_after_collect)
 
-        threading.Thread(target=auto_worker, daemon=True).start()
+        def _auto_guarded():
+            # 自動取得スレッドを例外安全に。完了処理(_auto_send_after_collect)に
+            # 到達できなくても必ずボタン/実行状態を復帰させる。
+            try:
+                auto_worker()
+            except Exception as e:
+                try:
+                    self._thread_log(f"  ✘ 自動取得スレッドで予期しない例外: {e}")
+                except Exception:
+                    pass
+                self.root.after(0, self._auto_send_after_collect)
+
+        threading.Thread(target=_auto_guarded, daemon=True).start()
 
     def _auto_send_after_collect(self):
         """自動取得完了後にメール送信"""
@@ -9162,7 +11253,11 @@ class NetCounterApp:
 
             # ウィンドウサイズ・位置
             if layout.get("zoomed"):
-                self.root.state("zoomed")
+                self._want_zoomed = True
+                try:
+                    self.root.state("zoomed")
+                except Exception:
+                    pass
             elif "geometry" in layout:
                 self.root.geometry(layout["geometry"])
 
@@ -9175,6 +11270,22 @@ class NetCounterApp:
                     except Exception:
                         pass
                 self.root.after(100, apply_sash)
+        except Exception:
+            pass
+
+    def _on_minimize(self, event=None):
+        """最小化ボタン押下時: タスクトレイへ格納（pystray 利用可能時のみ）。"""
+        # ルートウィンドウ自身の Unmap のみ対象（子ウィジェットの Unmap は無視）
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        if not getattr(self, "_tray_minimize", False):
+            return
+        if not (HAS_PYSTRAY and getattr(self, "_tray_icon", None)):
+            return
+        try:
+            if self.root.state() == "iconic":
+                # 最小化アニメ完了後にトレイへ（withdraw）
+                self.root.after(10, self.root.withdraw)
         except Exception:
             pass
 
@@ -9218,8 +11329,8 @@ class NetCounterApp:
         try:
             # アイコン画像を読み込み
             icon_img = None
-            ico_path = _BASE_DIR / "net_counter.ico"
-            if ico_path.exists():
+            ico_path = _find_app_icon()
+            if ico_path:
                 try:
                     icon_img = PILImage.open(str(ico_path))
                 except Exception:
@@ -9295,6 +11406,8 @@ class DeviceDialog:
             ("ユーザー名:", "username", self.device.username),
             ("パスワード:", "password", self.device.password),
             ("Enable PW:", "enable_password", self.device.enable_password),
+            ("設置場所:", "location", getattr(self.device, "location", "")),
+            ("使用用途:", "purpose",  getattr(self.device, "purpose",  "")),
         ]
 
         self.entries = {}
@@ -9709,6 +11822,8 @@ class DeviceDialog:
             enabled=self.enabled_var.get(),
             group=self.group_var.get().strip(),
             source_ip=src_ip,
+            location=self.entries["location"].get().strip() if "location" in self.entries else "",
+            purpose=self.entries["purpose"].get().strip()   if "purpose"  in self.entries else "",
         )
 
         if self.callback:
@@ -10980,8 +13095,15 @@ class ScheduleDialog:
         max_w = int(screen_w * 0.9)
         max_h = int(screen_h * 0.85)
 
-        # 幅: inner + スクロールバー + 余白
-        needed_w = inner_req_w + sb_w + 12
+        # 幅: inner + スクロールバー + 余白（右端が切れないよう余白多め）
+        needed_w = inner_req_w + sb_w + 28
+        # カレンダー(2か月=各260px固定)＋操作ボタン列が切れないよう下限を確保
+        try:
+            self.calendar_picker.update_idletasks()
+            cal_w = self.calendar_picker.winfo_reqwidth()
+        except Exception:
+            cal_w = 0
+        needed_w = max(needed_w, cal_w + 80, 920)
         w = min(max(560, needed_w), max_w)
 
         # 高さ: inner + ボタンフレーム高さ + 余白
@@ -10996,9 +13118,9 @@ class ScheduleDialog:
         h = min(max(400, needed_h), max_h)
 
         self.win.geometry(f"{w}x{h}")
-        # 縦方向のみリサイズ可 (画面より大きければスクロール、小さければ拡張可)
-        self.win.resizable(False, True)
-        self.win.minsize(w, min(400, h))
+        # 横・縦ともリサイズ可（右端が切れた場合に手動で広げられるように）
+        self.win.resizable(True, True)
+        self.win.minsize(min(w, 880), min(400, h))
 
     def _on_mode_change(self):
         """モード切替時にUI状態を更新"""
@@ -11855,133 +13977,6 @@ class GeneralDialog:
         ).grid(row=next_row(), column=0, columnspan=3,
                 sticky="w", pady=(2, 0))
 
-        # ══════════ バックアップ・ログ ══════════
-        section_header("💾 バックアップ・ログ")
-
-        # モード選択用の共通オプション (ラジオ)
-        mode_opts = {"font": FONT_MONO, "fg": FG_TEXT, "bg": BG_DARK,
-                      "selectcolor": BG_INPUT, "activebackground": BG_DARK}
-
-        # --- config バックアップ ---
-        r = next_row()
-        tk.Label(frame, text="config バックアップ:", font=FONT_MONO,
-                 fg=FG_TEXT, bg=BG_DARK).grid(
-                    row=r, column=0, sticky="e",
-                    padx=(0, 8), pady=(4, 4))
-        bk_frame = tk.Frame(frame, bg=BG_DARK)
-        bk_frame.grid(row=r, column=1, columnspan=2, sticky="w",
-                       pady=(4, 4))
-        self.backup_mode_var = tk.StringVar(
-            value=getattr(cfg, 'config_backup_mode', 'off'))
-        for mode_val in ConfigBackupManager.MODES:
-            label = ConfigBackupManager.MODE_LABELS[mode_val]
-            tk.Radiobutton(
-                bk_frame, text=label, value=mode_val,
-                variable=self.backup_mode_var, **mode_opts
-            ).pack(side="left", padx=(0, 6))
-
-        tk.Label(frame,
-                 text=("※ 取得実行時に running-config を " + str(CONFIGS_DIR) +
-                        " に保存します\n"
-                        "   (機器ごとサブフォルダ / 最大30世代ローテーション / "
-                        "前回との差分を自動検知)"),
-                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK, justify="left", anchor="w"
-        ).grid(row=next_row(), column=0, columnspan=3,
-                sticky="w", pady=(2, 0))
-
-        # --- システムログ取得 (show log / show logging 等) ---
-        sub_separator()
-        r = next_row()
-        tk.Label(frame, text="システムログ取得:", font=FONT_MONO,
-                 fg=FG_TEXT, bg=BG_DARK).grid(
-                    row=r, column=0, sticky="e",
-                    padx=(0, 8), pady=(14, 4))
-        log_frame = tk.Frame(frame, bg=BG_DARK)
-        log_frame.grid(row=r, column=1, columnspan=2, sticky="w",
-                        pady=(14, 4))
-        self.log_mode_var = tk.StringVar(
-            value=getattr(cfg, 'log_retrieve_mode', 'off'))
-        for mode_val in DeviceLogManager.MODES:
-            label = DeviceLogManager.MODE_LABELS[mode_val]
-            tk.Radiobutton(
-                log_frame, text=label, value=mode_val,
-                variable=self.log_mode_var, **mode_opts
-            ).pack(side="left", padx=(0, 6))
-
-        tk.Label(frame,
-                 text=("※ 取得実行時に show log / show logging 等を " +
-                        str(LOGS_DIR / "log") + " に保存します\n"
-                        "   (グループごとサブフォルダ / 機器単位で最大30世代 / "
-                        "前回比行数差も記録)"),
-                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK, justify="left", anchor="w"
-        ).grid(row=next_row(), column=0, columnspan=3,
-                sticky="w", pady=(2, 0))
-
-        # --- 診断情報取得 (show system / show int brief 等) ---
-        sub_separator()
-        r = next_row()
-        tk.Label(frame, text="診断情報取得:", font=FONT_MONO,
-                 fg=FG_TEXT, bg=BG_DARK).grid(
-                    row=r, column=0, sticky="e",
-                    padx=(0, 8), pady=(14, 4))
-        info_frame_ui = tk.Frame(frame, bg=BG_DARK)
-        info_frame_ui.grid(row=r, column=1, columnspan=2, sticky="w",
-                            pady=(14, 4))
-        self.info_mode_var = tk.StringVar(
-            value=getattr(cfg, 'info_retrieve_mode', 'off'))
-        for mode_val in DeviceLogManager.MODES:
-            label = DeviceLogManager.MODE_LABELS[mode_val]
-            tk.Radiobutton(
-                info_frame_ui, text=label, value=mode_val,
-                variable=self.info_mode_var, **mode_opts
-            ).pack(side="left", padx=(0, 6))
-
-        tk.Label(frame,
-                 text=("※ 取得実行時に show system / show interface brief / \n"
-                        "   show cpu 等の診断コマンド群をまとめて実行し、\n"
-                        "   " + str(LOGS_DIR / "info") + " に保存します\n"
-                        "   (グループごとサブフォルダ / コマンドはベンダー別に選定)"),
-                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK, justify="left", anchor="w"
-        ).grid(row=next_row(), column=0, columnspan=3,
-                sticky="w", pady=(2, 0))
-
-        # --- 詳細ログ取得 (show tech-support 等) ---
-        sub_separator()
-        r = next_row()
-        tk.Label(frame, text="詳細ログ取得:", font=FONT_MONO,
-                 fg=FG_TEXT, bg=BG_DARK).grid(
-                    row=r, column=0, sticky="e",
-                    padx=(0, 8), pady=(14, 4))
-        tech_frame = tk.Frame(frame, bg=BG_DARK)
-        tech_frame.grid(row=r, column=1, columnspan=2, sticky="w",
-                         pady=(14, 4))
-        self.tech_mode_var = tk.StringVar(
-            value=getattr(cfg, 'tech_retrieve_mode', 'off'))
-        for mode_val in DeviceLogManager.MODES:
-            label = DeviceLogManager.MODE_LABELS[mode_val]
-            tk.Radiobutton(
-                tech_frame, text=label, value=mode_val,
-                variable=self.tech_mode_var, **mode_opts
-            ).pack(side="left", padx=(0, 6))
-
-        tk.Label(frame,
-                 text=("※ 取得実行時に show tech-support 等を " +
-                        str(LOGS_DIR / "tech") + " に保存します\n"
-                        "   (出力が大きいため取得時間が延びます。週1回を推奨)\n"
-                        "\n"
-                        "   【取得可能】Cisco IOS / HP Aruba / Extreme / NEC IX /\n"
-                        "              Yamaha (画面出力をそのまま保存)\n"
-                        "   【注意】   Allied Telesis (tech-support.txt.gz) /\n"
-                        "              FortiGate (tac report) / Juniper (support\n"
-                        "              information) など、機器内部で tar/ファイル\n"
-                        "              生成するタイプは画面に全容が出ないため、\n"
-                        "              本機能では保存できません\n"
-                        "              (機器側で生成 → TFTP/SCP転送が必要)"),
-                 font=FONT_SMALL, fg=FG_DIM, bg=BG_DARK, justify="left", anchor="w"
-        ).grid(row=next_row(), column=0, columnspan=3,
-                sticky="w", pady=(2, 0))
-
-        # ボタン (ウィンドウ下端に固定。スクロール領域外)
         btn_frame = tk.Frame(self.win, bg=BG_DARK, padx=18)
         btn_frame.pack(side="bottom", fill="x", pady=(0, 14))
 
@@ -12099,10 +14094,12 @@ class GeneralDialog:
                 ping_before_collect=self.ping_before_var.get(),
                 ping_timeout=ping_to,
                 notify_on_complete=self.notify_var.get(),
-                config_backup_mode=self.backup_mode_var.get(),
-                log_retrieve_mode=self.log_mode_var.get(),
-                tech_retrieve_mode=self.tech_mode_var.get(),
-                info_retrieve_mode=self.info_mode_var.get(),
+                config_backup_mode=getattr(self.cfg, 'config_backup_mode', 'off'),
+                log_retrieve_mode=getattr(self.cfg, 'log_retrieve_mode', 'off'),
+                tech_retrieve_mode=getattr(self.cfg, 'tech_retrieve_mode', 'off'),
+                info_retrieve_mode=getattr(self.cfg, 'info_retrieve_mode', 'off'),
+                route_retrieve_mode=getattr(self.cfg, 'route_retrieve_mode', 'off'),
+                fdb_retrieve_mode=getattr(self.cfg, 'fdb_retrieve_mode', 'off'),
                 retry_count=max(0, min(3, int(self.retry_count_var.get().strip() or "1"))),
                 retry_interval=max(1, min(60, int(self.retry_interval_var.get().strip() or "5"))),
                 update_check_interval=max(0, min(168, int(self.update_interval_var.get().strip() or "6"))),
@@ -13277,6 +15274,7 @@ class AutoUpdater:
                 parent=self._root)
             if ans:
                 import subprocess, sys
+                _release_single_instance()  # 再起動先がMutexを取得できるように解放
                 subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
                 self._root.destroy()
 
@@ -13289,6 +15287,23 @@ class AutoUpdater:
 
 
 def main():
+    # 高DPIでぼやけないようにDPI対応にする（root生成より前に呼ぶ必要がある）
+    _enable_dpi_awareness()
+    # タスクバーが本アプリのアイコンを使うようにする
+    _set_app_user_model_id()
+
+    # 二重起動防止（既に起動中なら既存ウィンドウを前面に出して終了）
+    if not _acquire_single_instance():
+        _focus_existing_window()
+        try:
+            _r = tk.Tk()
+            _r.withdraw()
+            messagebox.showinfo(APP_TITLE, "既に起動しています。")
+            _r.destroy()
+        except Exception:
+            pass
+        return
+
     # tkinterdnd2 が使える場合は DnD 対応の Tk を使う
     try:
         from tkinterdnd2 import TkinterDnD
@@ -13296,17 +15311,71 @@ def main():
     except Exception:
         root = tk.Tk()
 
-    # アイコン設定（exe同梱 or スクリプト同階層の .ico を使用）
+    # 全ダイアログ(Toplevel)のタイトルバーを自動ダーク化するフックを設置
+    _install_dark_titlebar_hook()
+
+    # 起動直後のタイトルバー白対策:
+    # 構築中はウィンドウを隠し、ダーク適用後に表示することで初回描画から黒くする
     try:
-        import sys
-        base = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
-        ico = base / "net_counter.ico"
-        if ico.exists():
-            root.iconbitmap(str(ico))
+        root.withdraw()
     except Exception:
         pass
 
+    # アイコン設定（exe同梱 _internal / exe直下 / スクリプト同階層 の .ico を探索）
+    ico = _find_app_icon()
+    try:
+        if ico:
+            root.iconbitmap(str(ico))
+    except Exception:
+        pass
+    # タスクバー用に高解像アイコンも設定（高DPIでもぼやけないように）
+    try:
+        if ico:
+            from PIL import Image as _PImg, ImageTk as _PImgTk
+            _im = _PImg.open(str(ico))
+            try:
+                _im = _im.convert("RGBA")
+            except Exception:
+                pass
+            _photo = _PImgTk.PhotoImage(_im)
+            root.iconphoto(True, _photo)
+            root._icon_photo_ref = _photo  # GC防止のため参照を保持
+    except Exception:
+        pass
+
+    # 起動引数 --tray / --minimized: 最初からタスクトレイに格納して起動
+    #（pystray が無い/トレイ生成失敗時は通常表示にフォールバックし、見失いを防止）
+    _start_in_tray = any(
+        a.lower() in ("--tray", "--minimized", "/tray", "/min")
+        for a in _sys.argv[1:]
+    )
+
     app = NetCounterApp(root)
+
+    if _start_in_tray and HAS_PYSTRAY and getattr(app, "_tray_icon", None):
+        # トレイ常駐起動: ウィンドウは表示せず withdraw のまま mainloop へ
+        try:
+            _dark_titlebar(root)
+        except Exception:
+            pass
+    else:
+        # 通常表示（ダークタイトルバーを確実に適用してから表示）
+        try:
+            _dark_titlebar(root)
+            root.deiconify()
+            # withdraw中に設定したズーム状態を表示後に確実に再適用
+            if getattr(app, "_want_zoomed", False):
+                try:
+                    root.state("zoomed")
+                except Exception:
+                    pass
+            root.after(0, lambda: _dark_titlebar(root))   # 表示直後にも再適用
+        except Exception:
+            try:
+                root.deiconify()
+            except Exception:
+                pass
+
     root.mainloop()
 
 

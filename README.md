@@ -18,11 +18,11 @@
 
 **netcounter** is a desktop application for network engineers and operators. Connect to multi-vendor network devices via Telnet or SSH, automatically collect port counters, running configurations, and system logs, and generate professional reports in PDF, Excel, or HTML — all in a few clicks. Built-in diff detection alerts you whenever a device configuration changes, with desktop and email notifications.
 
-Originally built for daily port-counter audits on Allied Telesis switches, it has grown into a general-purpose collector and reporter that supports thirteen vendor families.
+Originally built for daily port-counter audits on Allied Telesis switches, it has grown into a general-purpose collector and reporter that supports fifteen vendor families.
 
 ### Key Features
 
-- **Multi-vendor support** — 13 vendor parsers implemented (2 production-verified, 11 experimental)
+- **Multi-vendor support** — 15 vendor parsers implemented (2 production-verified, 13 experimental)
 - **Port counter collection** — error rates, traffic statistics, link state, with cross-run delta detection
 - **Configuration backup** — automatic versioning (30 generations per device), unified-diff change detection
 - **System log analysis** — 6-category classification: CRITICAL / ERROR / WARNING / link down / link up / authentication failure
@@ -41,6 +41,8 @@ Originally built for daily port-counter audits on Allied Telesis switches, it ha
 | FortiGate | ✅ Production | FortiOS 7.x | Verified in field |
 | FortiSwitch | 🧪 Experimental | — | Parser implemented, not yet field-tested |
 | Cisco IOS | 🧪 Experimental | — | Parser implemented, not yet field-tested |
+| Cisco NX-OS | 🧪 Experimental | — | Parser implemented, not yet field-tested |
+| Arista EOS | 🧪 Experimental | — | Parser implemented, not yet field-tested |
 | Yamaha RTX | 🧪 Experimental | — | Parser implemented, not yet field-tested |
 | Juniper | 🧪 Experimental | — | Parser implemented, not yet field-tested |
 | Extreme Networks | 🧪 Experimental | — | Parser implemented, not yet field-tested |
@@ -133,11 +135,11 @@ Network engineer working with multi-vendor enterprise and carrier networks. Buil
 
 **netcounter** は、ネットワークエンジニア・運用担当者向けのデスクトップアプリケーションです。Telnet または SSH でマルチベンダー対応のネットワーク機器に接続し、ポートカウンター・running-config・システムログを自動取得して、PDF / Excel / HTML 形式のレポートを生成します。設定変更を自動検知し、デスクトップ通知とメールで知らせる機能も内蔵しています。
 
-もともとは Allied Telesis スイッチの日次ポートカウンター点検作業を自動化する目的で開発され、現在は13ベンダーに対応する汎用ツールに成長しています。
+もともとは Allied Telesis スイッチの日次ポートカウンター点検作業を自動化する目的で開発され、現在は15ベンダーに対応する汎用ツールに成長しています。
 
 ### 主な機能
 
-- **マルチベンダー対応** — 13ベンダーのパーサーを実装(2ベンダーが本番検証済、11ベンダーが実験的サポート)
+- **マルチベンダー対応** — 15ベンダーのパーサーを実装(2ベンダーが本番検証済、13ベンダーが実験的サポート)
 - **ポートカウンター収集** — エラー率・トラフィック統計・リンク状態の取得、前回比 delta 表示
 - **設定ファイル自動バックアップ** — 機器単位で30世代保持、unified-diff による変更検知
 - **システムログ解析** — 6カテゴリ自動分類(CRITICAL / ERROR / WARNING / リンクダウン / リンクアップ / 認証失敗)
@@ -156,6 +158,8 @@ Network engineer working with multi-vendor enterprise and carrier networks. Buil
 | FortiGate | ✅ 本番 | FortiOS 7.x | 現場検証済 |
 | FortiSwitch | 🧪 実験的 | — | パーサー実装済、実機未検証 |
 | Cisco IOS | 🧪 実験的 | — | パーサー実装済、実機未検証 |
+| Cisco NX-OS | 🧪 実験的 | — | パーサー実装済、実機未検証 |
+| Arista EOS | 🧪 実験的 | — | パーサー実装済、実機未検証 |
 | Yamaha RTX | 🧪 実験的 | — | パーサー実装済、実機未検証 |
 | Juniper | 🧪 実験的 | — | パーサー実装済、実機未検証 |
 | Extreme Networks | 🧪 実験的 | — | パーサー実装済、実機未検証 |
